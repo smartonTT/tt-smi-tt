@@ -143,9 +143,7 @@ def test_post_reset_waits_until_every_chip_cleared_its_reset_marker(
     assert markers_at_post_reset == [[CMD_CLEAR] * 32]
 
 
-def test_chips_that_never_clear_the_reset_marker_are_named(
-    galaxy, monkeypatch, capsys
-):
+def test_chips_that_never_clear_the_reset_marker_are_named(galaxy, monkeypatch, capsys):
     (galaxy / "devices" / "0000:47:00.0" / "config").write_bytes(
         b"\x52\x1e\x40\xb1" + CMD_MARKER
     )
