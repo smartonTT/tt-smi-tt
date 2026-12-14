@@ -16,6 +16,9 @@ GALAXY_BDFS = [
     for base in (0x00, 0x40, 0x80, 0xC0)
     for i in range(1, 9)
 ]
+# PCI_COMMAND (config bytes 4-5): bit 6 is tt-kmd's reset marker, set by USER_RESET.
+CMD_CLEAR = b"\x00\x00"
+CMD_MARKER = b"\x40\x00"
 
 
 def add_chip(sysfs, bdf):
@@ -23,7 +26,7 @@ def add_chip(sysfs, bdf):
     dev.mkdir(parents=True)
     (dev / "vendor").write_text("0x1e52\n")
     (dev / "device").write_text("0xb140\n")
-    (dev / "config").write_bytes(b"\x52\x1e\x40\xb1")
+    (dev / "config").write_bytes(b"\x52\x1e\x40\xb1" + CMD_CLEAR)
     os.symlink(sysfs / "drivers" / "tenstorrent", dev / "driver")
 
 
@@ -109,3 +112,44 @@ def test_rescan_always_writes_through_sudo_tee(tmp_path, monkeypatch, capsys):
     assert calls == [(["sudo", "tee", str(tmp_path / "rescan")], "1")]
     assert not (tmp_path / "rescan").exists()
     assert "PCI rescan failed: sudo: a password is required" in capsys.readouterr().out
+
+
+def set_marker(galaxy, on):
+    for bdf in GALAXY_BDFS:
+        (galaxy / "devices" / bdf / "config").write_bytes(
+            b"\x52\x1e\x40\xb1" + (CMD_MARKER if on else CMD_CLEAR)
+        )
+
+
+def test_post_reset_waits_until_every_chip_cleared_its_reset_marker(
+    galaxy, monkeypatch
+):
+    set_marker(galaxy, True)
+    markers_at_post_reset = []
+
+    def ioctl(ids, flag):
+        if flag == reset.IoctlResetFlags.POST_RESET:
+            markers_at_post_reset.append(
+                [
+                    (galaxy / "devices" / bdf / "config").read_bytes()[4:6]
+                    for bdf in GALAXY_BDFS
+                ]
+            )
+        return []
+
+    monkeypatch.setattr(reset, "parallel_reset_device_ioctl", ioctl)
+    monkeypatch.setattr(reset, "_pci_rescan", lambda: set_marker(galaxy, False))
+    assert run_reset(reinit=False) == 0
+    assert markers_at_post_reset == [[CMD_CLEAR] * 32]
+
+
+def test_chips_that_never_clear_the_reset_marker_are_named(
+    galaxy, monkeypatch, capsys
+):
+    (galaxy / "devices" / "0000:47:00.0" / "config").write_bytes(
+        b"\x52\x1e\x40\xb1" + CMD_MARKER
+    )
+    monkeypatch.setattr(reset, "GLX_RECOUNT_TIMEOUT_S", 0)
+    monkeypatch.setattr(reset, "_pci_rescan", lambda: None)
+    assert run_reset(reinit=False) == reset.GLX_EXIT_CHIPS_MISSING
+    assert "0000:47:00.0 (tray 2)" in capsys.readouterr().out

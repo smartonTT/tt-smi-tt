@@ -185,16 +185,6 @@ def parallel_reset_device_ioctl(device_ids: List[int], flag: int) -> List[int]:
     return failed
 
 
-def timed_wait(seconds):
-    print("\033[93mWaiting for {} seconds: 0\033[0m".format(seconds), end='')
-    sys.stdout.flush()
-
-    for i in range(1, seconds + 1):
-        time.sleep(1)
-        print("\r\033[93mWaiting for {} seconds: {}\033[0m".format(seconds, i), end='')
-        sys.stdout.flush()
-    print()
-
 # Keep this function for now, but it's not used anywhere in the codebase. 
 # It is the check that is used in Funtest for Galaxy systems and we might need to reference it later.
 def check_wh_galaxy_eth_link_status(devices):
@@ -409,7 +399,9 @@ def _bmc_problem() -> str:
 
 def _glx_chips() -> tuple:
     """Tenstorrent chips in sysfs: (BDF -> PCI device id of every chip listed,
-    set of BDFs that answer config reads (not all ones) with the driver bound)."""
+    set of BDFs that answer config reads (not all ones), have the driver bound
+    and have PCI_COMMAND bit 6 clear: tt-kmd's USER_RESET sets it as the reset
+    marker and POST_RESET fails while it is still set)."""
     known, present = {}, set()
     for path in glob.glob(os.path.join(SYSFS_PCI, "devices", "*")):
         bdf = os.path.basename(path)
@@ -420,8 +412,9 @@ def _glx_chips() -> tuple:
             with open(os.path.join(path, "device")) as f:
                 known[bdf] = f.read().strip()
             with open(os.path.join(path, "config"), "rb") as f:
-                if f.read(2) != b"\x52\x1e":
-                    continue
+                config = f.read(6)
+            if config[:2] != b"\x52\x1e" or int.from_bytes(config[4:6], "little") & 0x40:
+                continue
             driver = os.readlink(os.path.join(path, "driver"))
             if os.path.basename(driver) == "tenstorrent":
                 present.add(bdf)
@@ -473,6 +466,7 @@ def glx_6u_trays_reset(
     2. Perform USER_RESET ioctl on all chips
     3. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
     4. Recount every 10 s (rescanning PCI each time), up to 120 s, until all 32 chips are back
+       (config answers, driver bound, reset marker cleared)
     5. Perform POST_RESET ioctl on all chips
     6. Reinit all chips
     Exits GLX_EXIT_CHIPS_MISSING (4) naming each chip not back, by BDF and tray.
@@ -586,7 +580,7 @@ def glx_6u_trays_reset(
         tray = galaxy_tray(int(bdf.split(":")[1], 16), ubb_bus_ids)
         print(
             CMD_LINE_COLOR.RED,
-            f"Error: chip {bdf} (tray {tray}) did not come back after reset.",
+            f"Error: chip {bdf} (tray {tray}) did not come back (or kept its reset marker) after reset.",
             CMD_LINE_COLOR.ENDC,
         )
     if missing or len(present) < GLX_EXPECTED_CHIPS:
