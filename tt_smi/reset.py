@@ -65,6 +65,7 @@ GLX_LINK_SPEED_TIMEOUT_S = 2  # a link starts at 2.5 GT/s and then speeds up
 # GT/s: some Blackhole Galaxies run their PCIe links at this on purpose, none slower
 GLX_MIN_LINK_SPEED = 16
 ALL_ONES = 0xFFFFFFFF  # what a read of a dead chip returns
+TELEMETRY_HEARTBEAT = 32  # UMD's tag TIMER_HEARTBEAT
 GLX_ARC_TIMEOUT_S = 3  # a running ARC moves its heartbeat about 10 times a second
 # Links are up about 5 s after the chips; a port without a partner trains for 40-60 s,
 # so cable ports get only 10 s more once the links inside the box are up.
@@ -510,23 +511,25 @@ def _glx_slow_links(present: dict) -> dict:
 
 
 def _glx_not_restored(present: dict) -> List[str]:
-    """BDFs of the chips whose memory space is off (PCI_COMMAND bit 1): POST_RESET does
-    not turn it on for a chip that did not take USER_RESET. Such a chip cannot be read."""
+    """BDFs of the chips that must not be read: off the bus again, or with memory space
+    off (PCI_COMMAND bit 1). POST_RESET does not turn that on for a chip that did not
+    take USER_RESET."""
     off = []
     for bdf in present:
         try:
             with open(os.path.join(SYSFS_PCI, "devices", bdf, "config"), "rb") as f:
-                if not f.read(6)[4] & 2:
-                    off.append(bdf)
+                config = f.read(6)
+            if config[:2] != b"\x52\x1e" or not config[4] & 2:
+                off.append(bdf)
         except (OSError, IndexError):
             off.append(bdf)
     return off
 
 
 def _glx_silent_arcs(present: dict) -> List[str]:
-    """BDFs of the chips whose ARC does not answer: tt-kmd's tt_heartbeat cannot be read
-    or stands still. A chip has no such file with an older tt-kmd, or when its ARC hung
-    while the driver was loading: then UMD waits for its firmware instead.
+    """BDFs of the chips whose ARC does not answer: its heartbeat cannot be read or stands
+    still. It comes from tt-kmd's tt_heartbeat, or from UMD for a chip without that file:
+    an older tt-kmd, or the ARC hung while the driver was loading.
     A chip that reads all ones is not read again: that could crash the host."""
     dead = set()
 
@@ -535,30 +538,29 @@ def _glx_silent_arcs(present: dict) -> List[str]:
             return "unreadable"
         path = f"{SYSFS_PCI}/devices/{bdf}/tenstorrent/tenstorrent!{present[bdf]}/tt_heartbeat"
         try:
-            with open(path) as f:
-                value = f.read()
-            if value.strip() != str(ALL_ONES):
-                return value
+            if os.path.exists(path):
+                with open(path) as f:
+                    value = f.read().strip()
+            else:
+                device = TTDevice.create(present[bdf])
+                device.init_tt_device(datetime.timedelta(0))
+                telemetry = device.get_arc_telemetry_reader()
+                value = str(telemetry.read_entry(TELEMETRY_HEARTBEAT))
+        except Exception:  # not ready yet
+            return "unreadable"
+        if value == str(ALL_ONES):
             dead.add(bdf)
             return "unreadable"
-        except OSError:
-            return "unreadable" if os.path.exists(path) else None
+        return value
 
     first = {bdf: heartbeat(bdf) for bdf in present}
-    not_ready = []
-    for bdf in [b for b in present if first[b] is None]:
-        try:
-            TTDevice.create(present[bdf]).init_tt_device(
-                datetime.timedelta(seconds=GLX_ARC_TIMEOUT_S)
-            )
-        except Exception:
-            not_ready.append(bdf)
-    silent = [b for b in present if first[b] is not None]
+    silent = list(present)
     deadline = time.monotonic() + GLX_ARC_TIMEOUT_S
-    while silent and time.monotonic() < deadline:
+    while True:
+        silent = [b for b in silent if heartbeat(b) in (first[b], "unreadable")]
+        if not silent or time.monotonic() >= deadline:
+            return sorted(silent)
         time.sleep(0.1)
-        silent = [b for b in silent if heartbeat(b) in (first[b], "unreadable", None)]
-    return sorted(silent + not_ready)
 
 
 def _glx_eth_ports(present: dict) -> tuple:
@@ -647,7 +649,8 @@ def _glx_reset_once(known_before: dict, timeout_s: int) -> int:
     chips are back at full PCIe speed, took POST_RESET, their ARCs answer and their links
     are up. Names the chips at fault."""
     # Not from UMD: with TT_VISIBLE_DEVICES set it leaves chips out, but all are reset
-    device_ids = sorted(int(n) for n in os.listdir(DEV_TENSTORRENT) if n.isdigit())
+    nodes = glob.glob(f"{DEV_TENSTORRENT}/[0-9]*")
+    device_ids = sorted(int(os.path.basename(node)) for node in nodes)
 
     link_reset = should_use_secondary_bus_reset(True)
     if link_reset:

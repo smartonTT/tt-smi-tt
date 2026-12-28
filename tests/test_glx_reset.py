@@ -3,6 +3,7 @@
 """Unit tests for the chip recount in tt-smi -glx_reset (sysfs and ioctls faked, no hardware)."""
 
 import datetime
+import itertools
 import os
 import shutil
 import time
@@ -42,6 +43,7 @@ def set_marker(galaxy, bdfs, on):
 class FakeDevice:
     """Chip whose Ethernet ports are all up, unless ports[chip] says otherwise."""
 
+    beats = itertools.count()
     ports = {}  # chip: (port, its status, or an exception for the whole chip)
 
     @classmethod
@@ -54,6 +56,13 @@ class FakeDevice:
 
     def init_tt_device(self, timeout):
         assert isinstance(timeout, datetime.timedelta)  # an int is a TypeError in UMD
+
+    def get_arc_telemetry_reader(self):
+        return self
+
+    def read_entry(self, tag):
+        assert tag == 32
+        return next(self.beats)
 
     def noc_read32(self, x, y, addr):
         assert (y, addr) == (25, 0x7CC04) and 20 <= x <= 29
@@ -359,23 +368,28 @@ def test_chip_already_off_the_bus_before_the_reset_is_named(
 
 
 @pytest.mark.parametrize("with_file", (0, 31))
-@pytest.mark.parametrize("answers", (True, False))
+@pytest.mark.parametrize("arc", ("runs", "frozen", "all ones", "does not start"))
 def test_chip_without_heartbeat_file_is_asked_through_umd(
-    galaxy, monkeypatch, capsys, with_file, answers
+    galaxy, monkeypatch, capsys, with_file, arc
 ):
     # tt-kmd adds the file only when it loads, and only for a chip whose ARC answers then
     beat = beat_function(galaxy, GALAXY_BDFS[:with_file])
     monkeypatch.setattr(reset.time, "sleep", beat)
+    reads = []
 
-    def init(device, timeout):
-        if not answers:
+    def read_entry(device, tag):
+        reads.append(1)
+        if arc == "does not start":
             raise RuntimeError("ARC did not start")
+        return {"runs": len(reads), "frozen": 7, "all ones": 0xFFFFFFFF}[arc]
 
-    monkeypatch.setattr(FakeDevice, "init_tt_device", init)
-    assert run_reset() == int(not answers)
+    monkeypatch.setattr(FakeDevice, "read_entry", read_entry)
+    assert run_reset() == int(arc != "runs")
+    silent = 0 if arc == "runs" else 32 - with_file
     out = capsys.readouterr().out
-    silent = 0 if answers else 32 - with_file
     assert out.count("ARC does not answer") == silent * reset.GLX_RESET_TRIES
+    if arc == "all ones":  # such a chip is not read again in that try
+        assert len(reads) == silent * reset.GLX_RESET_TRIES
 
 
 def test_every_chip_is_reset_when_umd_sees_only_some(fake_galaxy, monkeypatch):
@@ -391,17 +405,36 @@ def test_every_chip_is_reset_when_umd_sees_only_some(fake_galaxy, monkeypatch):
     ]
 
 
-def test_chip_the_driver_did_not_restore_is_not_read(galaxy, monkeypatch, capsys):
-    config = galaxy / "devices/0000:42:00.0/config"
-    config.write_bytes(b"\x52\x1e\x40\xb1\x00\x00")
+@pytest.mark.parametrize("config", (b"\x52\x1e\x40\xb1\x00\x00", b"\xff" * 6))
+def test_chip_the_driver_did_not_restore_is_not_read(
+    galaxy, monkeypatch, capsys, config
+):
+    def ioctl(ids, flag):
+        if flag == reset.IoctlResetFlags.POST_RESET:
+            (galaxy / "devices/0000:42:00.0/config").write_bytes(config)
+        return []
+
+    monkeypatch.setattr(reset, "parallel_reset_device_ioctl", ioctl)
     opened = []
     create = FakeDevice.create
     monkeypatch.setattr(FakeDevice, "create", lambda i: opened.append(i) or create(i))
     with pytest.raises(SystemExit) as exc:
         reset.glx_6u_trays_reset(reinit=False, tries=1)
     assert exc.value.code == 1
-    assert sorted(opened) == sorted(set(range(32)) - {9})
+    assert set(opened) == set(range(32)) - {9}
     assert "chip 0000:42:00.0 (tray 2) was not set up" in capsys.readouterr().out
+
+
+def test_without_any_device_node_the_trays_are_still_reset(galaxy, monkeypatch):
+    shutil.rmtree(galaxy / "dev")  # every chip off the bus
+
+    def tray_reset():
+        (galaxy / "dev").mkdir()
+        for index in range(32):
+            (galaxy / "dev" / str(index)).touch()
+
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", tray_reset)
+    assert run_reset() == 0
 
 
 def test_failed_rescan_is_reported(monkeypatch, tmp_path, capsys):
