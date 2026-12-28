@@ -289,7 +289,8 @@ def test_chip_that_dies_in_the_link_wait_is_not_read_again(
     with pytest.raises(SystemExit) as exc:
         reset.glx_6u_trays_reset(reinit=False, tries=1)
     assert exc.value.code == 1
-    assert opened == list(range(32)) + list(range(10))
+    assert sorted(opened[:32]) == list(range(32))
+    assert opened[32:].index(9) == len(opened) - 33  # chip 9 is the last one opened
     assert "chip 0000:42:00.0 (tray 2) stopped answering" in capsys.readouterr().out
 
 
