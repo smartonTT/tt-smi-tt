@@ -399,27 +399,40 @@ def test_chip_already_off_the_bus_before_the_reset_is_named(
 
 
 @pytest.mark.parametrize("with_file", (0, 31))
-@pytest.mark.parametrize("arc", ("runs", "frozen", "all ones", "does not start"))
+@pytest.mark.parametrize("arc", ("runs", "frozen", "all ones", "gives up"))
 def test_chip_without_heartbeat_file_is_asked_through_umd(
     galaxy, monkeypatch, capsys, with_file, arc
 ):
     # tt-kmd adds the file only when it loads, and only for a chip whose ARC answers then
     beat = beat_function(galaxy, GALAXY_BDFS[:with_file])
     monkeypatch.setattr(reset.time, "sleep", beat)
-    reads = []
+    monkeypatch.setattr(reset, "should_use_secondary_bus_reset", lambda g: True)
+    reads, again = [], []
+
+    def ioctl(ids, flag):
+        if len(ids) < 32:
+            again.append(ids)
+        return []
+
+    def init_tt_device(device, timeout):
+        assert isinstance(timeout, datetime.timedelta)  # an int is a TypeError in UMD
+        if arc == "gives up":  # hung PCIe link or NOC, or the ARC does not start
+            reads.append(1)
+            raise RuntimeError("Device 0: PCIe hang detected")
 
     def read_entry(device, tag):
         reads.append(1)
-        if arc == "does not start":
-            raise RuntimeError("ARC did not start")
         return {"runs": len(reads), "frozen": 7, "all ones": 0xFFFFFFFF}[arc]
 
+    monkeypatch.setattr(reset, "parallel_reset_device_ioctl", ioctl)
+    monkeypatch.setattr(FakeDevice, "init_tt_device", init_tt_device)
     monkeypatch.setattr(FakeDevice, "read_entry", read_entry)
     assert run_reset() == int(arc != "runs")
     silent = 0 if arc == "runs" else 32 - with_file
     out = capsys.readouterr().out
     assert out.count("ARC does not answer") == silent * reset.GLX_RESET_TRIES
-    if arc == "all ones":  # such a chip is not read again in that try
+    if arc in ("all ones", "gives up"):  # not read or set up again in that try
+        assert not again
         assert len(reads) == silent * reset.GLX_RESET_TRIES
 
 

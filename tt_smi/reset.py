@@ -538,9 +538,10 @@ def _glx_not_restored(present: dict) -> List[str]:
 
 def _glx_silent_arcs(present: dict) -> tuple:
     """(BDFs of the chips whose ARC does not answer: its heartbeat cannot be read or stands
-    still, those of them that read all ones). The heartbeat comes from tt-kmd's tt_heartbeat, or from UMD for a chip without that file:
-    an older tt-kmd, or the ARC hung while the driver was loading.
-    A chip that reads all ones is not read again: that could crash the host."""
+    still, those of them that must not be read again). The heartbeat comes from tt-kmd's
+    tt_heartbeat, or from UMD for a chip without that file: an older tt-kmd, or the ARC hung
+    while the driver was loading. A chip that reads all ones, or that UMD gives up on (hung
+    PCIe link or NOC, or no ARC), is not read again: that could crash the host."""
     dead = set()
 
     def heartbeat(bdf):
@@ -553,11 +554,13 @@ def _glx_silent_arcs(present: dict) -> tuple:
                     value = f.read().strip()
             else:
                 device = TTDevice.create(present[bdf])
-                device.init_tt_device(datetime.timedelta(0))
+                device.init_tt_device(datetime.timedelta(seconds=GLX_ARC_TIMEOUT_S))
                 telemetry = device.get_arc_telemetry_reader()
                 value = str(telemetry.read_entry(TELEMETRY_HEARTBEAT))
-        except Exception:  # not ready yet
+        except OSError:  # tt-kmd found no ARC, or not yet
             return "unreadable"
+        except Exception:  # from UMD
+            value = str(ALL_ONES)
         if value == str(ALL_ONES):
             dead.add(bdf)
             return "unreadable"
