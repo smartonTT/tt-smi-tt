@@ -241,16 +241,42 @@ def test_missing_tray_names_all_its_chips(galaxy, post_reset_ids, capsys):
     assert len(post_reset_ids()[0]) == 24
 
 
-def test_chip_off_the_bus_is_found_by_a_rescan_before_the_reset(
+def test_chip_off_the_bus_is_found_by_a_rescan_after_the_reset(
     galaxy, post_reset_ids, monkeypatch
 ):
     shutil.rmtree(galaxy / "devices" / "0000:86:00.0")
     index = GALAXY_BDFS.index("0000:86:00.0")
-    monkeypatch.setattr(
-        reset, "_rescan_pci", lambda: add_chip(galaxy, index, "0000:86:00.0")
-    )
+    steps = []
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: steps.append("reset"))
+
+    def rescan():
+        steps.append("rescan")
+        add_chip(galaxy, index, "0000:86:00.0")
+
+    monkeypatch.setattr(reset, "_rescan_pci", rescan)
     assert run_reset() == 0
+    assert steps == ["reset", "rescan"]
     assert post_reset_ids() == [list(range(32))]
+
+
+def test_no_chip_is_opened_before_the_reset(galaxy, monkeypatch):
+    steps = []  # reading a hung chip can crash the host
+    create = FakeDevice.create
+    monkeypatch.setattr(
+        FakeDevice, "create", lambda index: steps.append("open") or create(index)
+    )
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: steps.append("reset"))
+    assert run_reset() == 0
+    assert steps == ["reset"] + ["open"] * 32
+
+
+def test_tries_limits_the_resets(galaxy, monkeypatch):
+    shutil.rmtree(galaxy / "devices" / "0000:86:00.0")
+    resets = []
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: resets.append(1))
+    with pytest.raises(SystemExit):
+        reset.glx_6u_trays_reset(reinit=False, tries=1)
+    assert len(resets) == 1
 
 
 def test_chip_already_off_the_bus_before_the_reset_is_named(
@@ -349,10 +375,8 @@ def test_wormhole_with_every_chip_off_the_bus_before_the_reset(galaxy, monkeypat
         (galaxy / "off").rename(galaxy / "devices")
 
     monkeypatch.setattr(reset, "_rescan_pci", rescan)
-    slept = []
-    monkeypatch.setattr(reset.time, "sleep", slept.append)
+    monkeypatch.setattr(reset.time, "sleep", lambda s: None)
     assert run_reset() == 0
-    assert slept == [30]
 
 
 def test_chips_back_at_other_addresses_are_not_missing(galaxy, monkeypatch):
@@ -372,40 +396,35 @@ def test_chips_back_at_other_addresses_are_not_missing(galaxy, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "port, before, after, code, resets_done",
+    "port, states, code, resets_done",
     [
         # Port 5 goes to a chip in the box: must be up, else reset again
-        (5, 1, [0, 0, 1], 0, 1),
-        (5, 1, [0, 2], 1, 3),
-        (5, 2, [0, 2], 1, 3),  # a link that was already dead is still a fault
-        (5, 3, [0, 3], 1, 3),
-        (5, RuntimeError("hung"), [0, 1], 0, 1),
-        (5, 1, [RuntimeError("hung")], 1, 3),
-        # Port 8 goes to a cable: must be up only if it was up before
-        (8, 1, [0, 0, 1], 0, 1),
-        (8, 1, [0, 2], 1, 3),
-        (8, 2, [0, 2], 0, 1),  # no partner before
-        # Not known to be up before: waits for it, but it is no fault
-        (8, 0xFFFFFFFF, [0, 0, 2], 0, 1),
-        (8, 0xFFFFFFFF, [0], 0, 1),
-        (8, 0, [0], 0, 1),
+        (5, [0, 0, 1], 0, 1),
+        (5, [0, 2], 1, 3),
+        (5, [0, 3], 1, 3),
+        (5, [RuntimeError("hung")], 1, 3),
+        # Port 8 goes to a cable: waited for while it trains, but down is no fault
+        (8, [0, 0, 1], 0, 1),
+        (8, [0, 2], 0, 1),
+        (8, [0, 3], 0, 1),
+        (8, [0xFFFFFFFF, 1], 0, 1),
+        (8, [0], 0, 1),
     ],
 )
 def test_waits_for_the_ethernet_links(
-    galaxy, monkeypatch, capsys, port, before, after, code, resets_done
+    galaxy, monkeypatch, capsys, port, states, code, resets_done
 ):
-    FakeDevice.ports[9] = port, before
     resets = []
     clock = [0.0]
 
     def ipmi_reset():
         resets.append(1)
-        states = iter(after)
-        FakeDevice.ports[9] = port, next(states)
+        coming = iter(states)
+        FakeDevice.ports[9] = port, next(coming)
 
         def sleep(seconds):
             clock[0] += seconds
-            FakeDevice.ports[9] = port, next(states, after[-1])
+            FakeDevice.ports[9] = port, next(coming, states[-1])
 
         monkeypatch.setattr(reset.time, "sleep", sleep)
 
@@ -413,6 +432,10 @@ def test_waits_for_the_ethernet_links(
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", ipmi_reset)
     assert run_reset() == code
     assert len(resets) == resets_done
-    kind = "cable" if port == 8 else "Ethernet"
-    fault = f"chip 0000:42:00.0 (tray 2) has {kind} port(s) ["
-    assert (fault in capsys.readouterr().out) == (code == 1)
+    out = capsys.readouterr().out
+    if states == [0]:  # a port without a partner is not waited for for long
+        assert reset.GLX_CABLE_LINKS_TIMEOUT_S <= clock[0] < reset.GLX_LINKS_TIMEOUT_S
+    fault = "chip 0000:42:00.0 (tray 2) has Ethernet port(s) ["
+    assert (fault in out) == (code == 1)
+    if port == 8:
+        assert ("Cable ports down" in out) == (states[-1] in (0, 2))

@@ -96,7 +96,7 @@ uv run pre-commit install
 tt-smi can be used as a GUI (`tt-smi`) or CLI (`tt-smi -s`) to display system information and Tenstorrent device telemetry, and it can be used to reset Tenstorrent devices (`tt-smi -r`).
 
 ```
-tt-smi [-h] [-l] [-v] [-s] [-ls] [-f [snapshot filename]] [-c] [-r [TARGETS ...]] [--snapshot_no_tty] [-glx_reset] [-glx_reset_auto] [-glx_list_tray_to_device] [--no_reinit]
+tt-smi [-h] [-l] [-v] [-s] [-ls] [-f [snapshot filename]] [-c] [-r [TARGETS ...]] [--snapshot_no_tty] [-glx_reset] [--glx_reset_tries {1,2,3}] [-glx_reset_auto] [-glx_list_tray_to_device] [--no_reinit]
 ```
 
 ## Getting Help
@@ -105,7 +105,7 @@ Running tt-smi with the ```-h, --help``` flag displays the help text.
 
 ```
 $ tt-smi -h
-usage: tt-smi [-h] [-l] [-v] [-s] [-ls] [-f [snapshot filename]] [-c] [-r [TARGETS ...]] [--snapshot_no_tty] [-glx_reset] [-glx_reset_auto] [-glx_list_tray_to_device] [--no_reinit] [--use_luwen]
+usage: tt-smi [-h] [-l] [-v] [-s] [-ls] [-f [snapshot filename]] [-c] [-r [TARGETS ...]] [--snapshot_no_tty] [-glx_reset] [--glx_reset_tries {1,2,3}] [-glx_reset_auto] [-glx_list_tray_to_device] [--no_reinit] [--use_luwen]
 
 Tenstorrent System Management Interface (TT-SMI) is a command line utility to interact with all Tenstorrent devices on host. The main objective of TT-SMI is to provide a simple and easy-to-use
 interface to display devices, device telemetry, and system information. TT-SMI is also used to issue board-level resets.
@@ -124,6 +124,8 @@ options:
   --snapshot_no_tty     Force no-tty behavior in the snapshot to stdout
   -glx_reset, --galaxy_6u_trays_reset
                         Reset all the ASICs on the galaxy host; prefers no PCIe retimer reset (BMC v0.05.22+), falls back to legacy retimer reset
+  --glx_reset_tries {1,2,3}
+                        How often -glx_reset resets at most until every chip is back (default: 3)
   -glx_reset_auto, --galaxy_6u_trays_reset_auto
                         Reset all ASICs on the galaxy host, but do auto retries up to 3 times if reset fails
   -glx_list_tray_to_device, --galaxy_6u_list_tray_to_device
@@ -373,14 +375,14 @@ tt-smi -glx_reset
 Executing command: sudo ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF
 Recount after reset: 32/32 chips present
 Waiting for the Ethernet links...
-Ethernet ports up: 302 (before the reset: 302)
+Ethernet ports up: 302
  Re-initializing boards after reset....
  Detected Chips: 32
  Re-initialized 32 boards after reset. Exiting...
 ```
 This prefers `ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF` (no PCIe retimer reset). If that command fails — including older BMCs that reject it with `rsp=0xc9` (Parameter out of range) — tt-smi prints an error and falls back to the legacy `0x0` retimer reset so the trays still reset. BMC firmware v0.05.22 or later is required for the no-retimer path.
 
-After the reset, tt-smi counts the chips until all 32 are back and sends them POST_RESET. Then it waits up to 60 s until every Ethernet link inside the box is up, and every cable link that was up before the reset. If a chip is still missing after 15 s, fails POST_RESET, its ARC does not answer or one of those links stays down, it resets the Galaxy again, up to 3 tries in total. A chip that is off the PCIe bus is first looked for with a PCI rescan. It exits 0 only with 32/32 chips, every ARC answering and those links up. If a link is still down after the last try, it names the port and exits with code 1. A cable port that was not up before the reset may have no partner and does not count as a fault. If a chip is still missing after the last try, it exits with code 4 and names the chip by PCI BDF and tray. On a Wormhole Galaxy it still waits 30 s before counting and does not check the ARCs or the Ethernet ports.
+After the reset, tt-smi counts the chips until all 32 are back and sends them POST_RESET. Then it waits up to 60 s until every Ethernet link inside the box is up, and up to 10 s more for the cable ports. If a chip is still missing after 15 s, fails POST_RESET, its ARC does not answer or a link inside the box stays down, it resets the Galaxy again, up to 3 tries in total (`--glx_reset_tries` lowers that). If a chip is off the PCIe bus after the reset, it rescans the bus. Before the reset it neither rescans the bus nor reads the chips, because reading a hung chip can crash the host. It exits 0 only with 32/32 chips, every ARC answering and every link inside the box up. If a link is still down after the last try, it names the port and exits with code 1. A cable port that is down may have no partner and does not count as a fault. If a chip is still missing after the last try, it exits with code 4 and names the chip by PCI BDF and tray. On a Wormhole Galaxy it still waits 30 s before counting and does not check the ARCs or the Ethernet ports.
 To identify the correct tray number for resetting specific devices, users can run `tt-smi -glx_list_tray_to_device / --galaxy_6u_list_tray_to_device`. This command displays a mapping table that shows the relationship between tray numbers, tray bus IDs, and the corresponding PCI device IDs, making it easier to target the appropriate devices for reset operations. Note that this command should not be run in a virtual machine (VM) environment as it requires direct hardware access to the Galaxy system.
 
 ```
