@@ -199,14 +199,17 @@ def test_silent_arc_is_reset_again(
 
 
 def test_chip_that_never_returns_is_named_by_bdf_and_tray(
-    galaxy, post_reset_ids, capsys
+    fake_galaxy, post_reset_ids, capsys
 ):
+    galaxy, ioctls = fake_galaxy
     (galaxy / "devices" / "0000:47:00.0" / "config").write_bytes(b"\xff\xff\xff\xff")
     assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
     out = capsys.readouterr().out
     assert "0000:47:00.0 (tray 2)" in out
     assert "Only 31/32 chips back." in out
     assert post_reset_ids() == [[i for i in range(32) if i != 14]] * 3
+    # no link reset with a tt-kmd older than 2.7.0
+    assert reset.IoctlResetFlags.RESET_PCIE_LINK not in [flag for flag, _ in ioctls]
 
 
 def test_chip_that_never_clears_the_reset_marker_is_named(
@@ -269,6 +272,50 @@ def test_chip_without_heartbeat_file_is_silent_when_others_have_one(
     out = capsys.readouterr().out
     assert f"chip {GALAXY_BDFS[31]} (tray 3) ARC does not answer" in out
     assert out.count("ARC does not answer") == reset.GLX_RESET_TRIES
+
+
+def fake_link_resets(monkeypatch, on_link_reset):
+    """Links are reset on this Galaxy: on_link_reset(ids) returns the ids that stay down.
+    Returns the list of the ids of every call."""
+    calls = []
+
+    def ioctl(ids, flag):
+        if flag != reset.IoctlResetFlags.RESET_PCIE_LINK:
+            return []
+        calls.append(list(ids))
+        return on_link_reset(ids)
+
+    monkeypatch.setattr(reset, "should_use_secondary_bus_reset", lambda g: True)
+    monkeypatch.setattr(reset, "parallel_reset_device_ioctl", ioctl)
+    return calls
+
+
+@pytest.mark.parametrize("comes_back_with", (1, 3, None))
+def test_link_down_after_the_tray_reset_is_reset_up_to_3_times(
+    galaxy, monkeypatch, comes_back_with
+):
+    config = galaxy / "devices" / GALAXY_BDFS[17] / "config"
+    alive = config.read_bytes()
+    tray_resets = []
+
+    def tray_reset():
+        tray_resets.append(1)
+        config.write_bytes(b"\xff" * 6)
+
+    def link_reset(ids):
+        if ids == [17] and calls.count([17]) == comes_back_with:
+            config.write_bytes(alive)
+        return [] if config.read_bytes() == alive else ids
+
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", tray_reset)
+    calls = fake_link_resets(monkeypatch, link_reset)
+    if comes_back_with:
+        assert run_reset() == 0
+        assert calls.count([17]) == comes_back_with
+        assert len(tray_resets) == 1
+    else:
+        assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
+        assert calls.count([17]) == 3 * len(tray_resets) == 9
 
 
 def test_ioctl_on_a_vanished_chip_counts_as_failed(monkeypatch):

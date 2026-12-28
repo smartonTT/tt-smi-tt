@@ -52,6 +52,7 @@ GLX_IPMI_OP_MODE_NO_RETIMER = "0x3"
 GLX_EXPECTED_CHIPS = 32
 GLX_EXIT_CHIPS_MISSING = 4
 GLX_RESET_TRIES = 3
+GLX_LINK_RESET_TRIES = 3
 # Chips are back within seconds of the reset. A chip still missing after 15 s gets
 # another reset; the last try waits longer before the reset is called failed.
 GLX_RECOUNT_TIMEOUT_S = 15
@@ -457,6 +458,22 @@ def _wait_for_glx_chips(timeout_s: int) -> tuple:
         time.sleep(1)
 
 
+def _glx_links_down() -> List[int]:
+    """/dev/tenstorrent index of each chip whose config space reads all ones: the driver
+    still holds it, but its PCIe link is down."""
+    down = []
+    for node in glob.glob(
+        os.path.join(SYSFS_PCI, "devices", "*", "tenstorrent", "tenstorrent!*")
+    ):
+        try:
+            with open(os.path.join(node, "..", "..", "config"), "rb") as f:
+                if f.read(2) == b"\xff\xff":
+                    down.append(int(node.rsplit("!", 1)[1]))
+        except OSError:  # the driver let go of the chip meanwhile
+            continue
+    return down
+
+
 def _glx_silent_arcs(present: dict) -> List[str]:
     """BDFs of the chips whose ARC does not answer: tt-kmd's tt_heartbeat cannot be read
     or stands still. Not checked when no chip has that file (older tt-kmd)."""
@@ -562,7 +579,8 @@ def _glx_reset_once(
     else:
         device_ids = pci_scan()
 
-    if should_use_secondary_bus_reset(True):
+    link_reset = should_use_secondary_bus_reset(True)
+    if link_reset:
         print(
             CMD_LINE_COLOR.BLUE,
             f"Issuing RESET_PCIE_LINK on {len(device_ids)} devices before IPMI reset...",
@@ -599,6 +617,15 @@ def _glx_reset_once(
         time.sleep(GLX_WORMHOLE_WAIT_S)
         timeout_s = GLX_LAST_RECOUNT_TIMEOUT_S
     known, present = _wait_for_glx_chips(timeout_s)
+    links_down = _glx_links_down() if link_reset else []
+    if links_down:
+        # A weak link can miss one link reset and come back with a later one
+        print(f"Resetting the PCIe link of {len(links_down)} chip(s) that did not answer...")
+        for _ in range(GLX_LINK_RESET_TRIES):
+            links_down = parallel_reset_device_ioctl(
+                links_down, IoctlResetFlags.RESET_PCIE_LINK
+            )
+        known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
     wormhole = wormhole or "0x401e" in known.values()
 
     # Issue POST_RESET ioctl on the devices that came back
@@ -671,10 +698,12 @@ def glx_6u_trays_reset(
 ):
     """
     Reset the ASICs on the galaxy systems with the following steps:
-    1. Perform USER_RESET ioctl on all chips, after a PCI rescan if any is off the bus
+    1. Perform RESET_PCIE_LINK (tt-kmd 2.7.0 on) and USER_RESET ioctls on
+       all chips, after a PCI rescan if any is off the bus
     2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
     3. Recount every second until all 32 chips are back
-       (config answers, driver bound, reset marker cleared)
+       (config answers, driver bound, reset marker cleared), then reset the PCIe link of
+       chips that do not answer
     4. Perform POST_RESET ioctl on the chips that are back
     5. Check that every chip's ARC heartbeat moves
     6. Wait up to GLX_LINKS_TIMEOUT_S until every Ethernet link inside the box is up,
