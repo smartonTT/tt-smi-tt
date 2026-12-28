@@ -45,6 +45,7 @@ class FakeDevice:
 
     beats = itertools.count()
     ports = {}  # chip: (port, its status, or an exception for the whole chip)
+    stuck = {}  # chip: port whose firmware stands still
     partners = {}  # (chip, port): chip on the other end; elsewhere in another box
 
     @classmethod
@@ -72,6 +73,8 @@ class FakeDevice:
             return self.index + 1
         if addr in (0x7CFF4, 0x7CFF8):
             return self.partners.get((self.index, x - 20), 99) + 1
+        if addr == 0x7CC70:
+            return 7 if self.stuck.get(self.index) == x - 20 else next(self.beats)
         assert addr == 0x7CC04
         return self.status if x - 20 == self.port else 1
 
@@ -97,6 +100,7 @@ def fake_galaxy(tmp_path, monkeypatch):
     monkeypatch.setattr(reset, "TTDevice", FakeDevice)
     monkeypatch.setattr(FakeDevice, "ports", {})
     monkeypatch.setattr(FakeDevice, "partners", {})
+    monkeypatch.setattr(FakeDevice, "stuck", {})
     monkeypatch.setattr(
         reset, "GLX_IN_BOX_CABLES_FILE", str(tmp_path / "cache" / "cables.json")
     )
@@ -316,8 +320,9 @@ def test_chip_that_dies_in_the_link_wait_is_not_read_again(
     with pytest.raises(SystemExit) as exc:
         reset.glx_6u_trays_reset(reinit=False, tries=1)
     assert exc.value.code == 1
-    assert sorted(opened[:32]) == list(range(32))
-    assert opened[32:].index(9) == len(opened) - 33  # chip 9 is the last one opened
+    # Two looks at every chip before the wait
+    assert sorted(opened[:64]) == sorted([*range(32)] * 2)
+    assert opened[64:].index(9) == len(opened) - 65  # chip 9 is the last one opened
     assert "chip 0000:42:00.0 (tray 2) stopped answering" in capsys.readouterr().out
 
 
@@ -788,3 +793,23 @@ def test_port_without_a_partner_id_does_not_stop_the_save(galaxy, monkeypatch):
     monkeypatch.setattr(FakeDevice, "partners", {(9, 8): -1, (6, 8): 15, (15, 8): 6})
     assert run_reset() == 0
     assert len(reset._load_in_box_cables()) == 2
+
+
+@pytest.mark.parametrize("moves_again", (True, False))
+def test_port_that_is_up_but_whose_firmware_stands_still_counts_as_down(
+    galaxy, monkeypatch, capsys, moves_again
+):
+    monkeypatch.setattr(FakeDevice, "stuck", {7: 7})
+    resets, waits = [], []
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: resets.append(1))
+    if moves_again:
+        monkeypatch.setattr(
+            reset.time, "sleep", lambda s: waits.append(s) or FakeDevice.stuck.clear()
+        )
+    else:
+        monkeypatch.setattr(reset, "GLX_LINKS_TIMEOUT_S", 0)
+    assert run_reset() == int(not moves_again)
+    assert len(resets) == (1 if moves_again else reset.GLX_RESET_TRIES)
+    assert len(waits) == moves_again
+    out = capsys.readouterr().out
+    assert ("0000:08:00.0 (tray 1) has Ethernet port(s) [7] down" in out) != moves_again

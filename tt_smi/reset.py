@@ -78,6 +78,7 @@ GLX_CABLE_LINKS_TIMEOUT_S = 10
 ETH_CORES = [(x, 25) for x in range(20, 30)]
 ETH_PORT_STATUS_ADDR = 0x7CC04
 ETH_TRAINING, ETH_UP, ETH_FAILED = 0, 1, 2  # 3 = not connected
+ETH_HEARTBEAT_ADDR = 0x7CC70  # its firmware counts this up, over 1000 times a second
 # Two words each: the unique id of a port's own chip and of the chip it is linked to
 ETH_LOCAL_CHIP_ADDR = 0x7CFD4
 ETH_REMOTE_CHIP_ADDR = 0x7CFF4
@@ -576,17 +577,22 @@ def _glx_silent_arcs(present: dict) -> tuple:
         time.sleep(0.1)
 
 
-def _glx_eth_ports(present: dict) -> tuple:
+def _glx_eth_ports(present: dict, beats: dict) -> tuple:
     """({(BDF, port): port status} of the Ethernet ports (Blackhole), None), or as soon as
-    a chip fails or reads all ones: (the ports so far, BDF of that chip)."""
+    a chip fails or reads all ones: (the ports so far, BDF of that chip). A port that says
+    it is up counts as training until its heartbeat has moved from the one in beats, where
+    the first call puts it: the firmware can stand still, for seconds or for good."""
     ports = {}
     for bdf, index in present.items():
         try:
             device = TTDevice.create(index)
             for port, (x, y) in enumerate(ETH_CORES):
                 status = device.noc_read32(x, y, ETH_PORT_STATUS_ADDR)
-                if status == ALL_ONES:
+                beat = device.noc_read32(x, y, ETH_HEARTBEAT_ADDR)
+                if ALL_ONES in (status, beat):
                     return ports, bdf
+                if beats.setdefault((bdf, port), beat) == beat and status == ETH_UP:
+                    status = ETH_TRAINING
                 if status <= 3:
                     ports[bdf, port] = status
         except Exception:
@@ -651,11 +657,14 @@ def _wait_for_glx_links(present: dict) -> dict:
     print("Waiting for the Ethernet links...")
     in_box_cables = _load_in_box_cables()
     deadline = time.monotonic() + GLX_LINKS_TIMEOUT_S
-    in_box_up = False
+    in_box_up, beats = False, {}
     while True:
-        now, lost = _glx_eth_ports(present)
+        first = not beats
+        now, lost = _glx_eth_ports(present, beats)
         if lost:
             return {lost: "stopped answering"}
+        if first:  # a second look shows which heartbeats move
+            continue
         in_box, cables, training = {}, {}, False
         for bdf in sorted(present):
             cable_ports = _glx_cable_ports(bdf)
@@ -682,7 +691,10 @@ def _wait_for_glx_links(present: dict) -> dict:
                     "A cable inside this box is down. If it was removed on purpose, "
                     f"delete {GLX_IN_BOX_CABLES_FILE}"
                 )
-            return {b: f"has Ethernet port(s) {p} down" for b, p in in_box.items()}
+            return {
+                b: f"has Ethernet port(s) {p} down (or their firmware stands still)"
+                for b, p in in_box.items()
+            }
         time.sleep(0.5)
 
 
