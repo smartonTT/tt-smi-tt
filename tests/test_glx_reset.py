@@ -71,6 +71,7 @@ def fake_galaxy(tmp_path, monkeypatch):
     monkeypatch.setattr(reset, "GLX_RECOUNT_TIMEOUT_S", 0)
     monkeypatch.setattr(reset, "GLX_LAST_RECOUNT_TIMEOUT_S", 0)
     monkeypatch.setattr(reset, "GLX_RESCAN_TIMEOUT_S", 0)
+    monkeypatch.setattr(reset, "GLX_LINK_SPEED_TIMEOUT_S", 0)
     monkeypatch.setattr(reset, "GLX_ARC_TIMEOUT_S", 0.05)
     monkeypatch.setattr(reset, "_rescan_pci", lambda: None)
     monkeypatch.setattr(reset, "TTDevice", FakeDevice)
@@ -403,6 +404,61 @@ def test_link_down_after_the_tray_reset_is_reset_up_to_3_times(
     else:
         assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
         assert calls.count([17]) == 3 * len(tray_resets) == 9
+
+
+def link_function(galaxy, bdf):
+    """Put this chip below a PCIe port of x8 at 32 GT/s; the result sets the link's
+    speed and width as the port shows them."""
+    port = galaxy / "port"
+    port.mkdir()
+    shutil.move(galaxy / "devices" / bdf, port / bdf)
+    os.symlink(port / bdf, galaxy / "devices" / bdf)
+    (port / "max_link_width").write_text("8\n")
+
+    def link(speed, width):
+        (port / "current_link_speed").write_text(f"{speed} GT/s PCIe\n")
+        (port / "current_link_width").write_text(f"{width}\n")
+
+    return link
+
+
+@pytest.mark.parametrize("slow", (("2.5", 8), ("8.0", 8), ("32.0", 4)))
+@pytest.mark.parametrize("normal_after", (1, 3, 4, None))
+def test_slow_link_is_treated_like_a_link_that_is_down(
+    galaxy, monkeypatch, capsys, slow, normal_after
+):
+    link = link_function(galaxy, "0000:46:00.0")
+    chip = GALAXY_BDFS.index("0000:46:00.0")
+    tray_resets = []
+
+    def tray_reset():
+        tray_resets.append(1)
+        link(*slow)
+
+    def link_reset(ids):
+        if ids == [chip] and calls.count([chip]) == normal_after:
+            link("16.0", 8)  # some boxes run their links at this speed on purpose
+        return []
+
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", tray_reset)
+    calls = fake_link_resets(monkeypatch, link_reset)
+    assert run_reset() == (0 if normal_after else 1)
+    assert calls.count([chip]) == (normal_after or 9)
+    assert len(tray_resets) == {1: 1, 3: 1, 4: 2, None: 3}[normal_after]
+    named = (
+        f"chip 0000:46:00.0 (tray 2) has a slow PCIe link ({slow[0]} GT/s x{slow[1]})"
+    )
+    assert (named in capsys.readouterr().out) == (len(tray_resets) > 1)
+
+
+def test_link_still_speeding_up_is_not_slow(galaxy, monkeypatch):
+    link = link_function(galaxy, "0000:46:00.0")
+    link("2.5", 8)
+    monkeypatch.setattr(reset, "GLX_LINK_SPEED_TIMEOUT_S", 2)
+    monkeypatch.setattr(reset.time, "sleep", lambda s: link("32.0", 8))
+    calls = fake_link_resets(monkeypatch, lambda ids: [])
+    assert run_reset() == 0
+    assert calls == [list(range(32))]
 
 
 def test_ioctl_on_a_vanished_chip_counts_as_failed(monkeypatch):

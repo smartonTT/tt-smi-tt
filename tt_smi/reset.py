@@ -60,6 +60,9 @@ GLX_LAST_RECOUNT_TIMEOUT_S = 120
 GLX_WORMHOLE_WAIT_S = 30  # Wormhole firmware boots slower: up to 90 s on a Galaxy
 GLX_RESCAN_TIMEOUT_S = 5
 GLX_RESCAN_WRITE_TIMEOUT_S = 30  # the rescan itself can block in the kernel
+GLX_LINK_SPEED_TIMEOUT_S = 2  # a link starts at 2.5 GT/s and then speeds up
+# GT/s: some Blackhole Galaxies run their PCIe links at this on purpose, none slower
+GLX_MIN_LINK_SPEED = 16
 ALL_ONES = 0xFFFFFFFF  # what a read of a dead chip returns
 GLX_ARC_TIMEOUT_S = 3  # a running ARC moves its heartbeat about 10 times a second
 # Links are up about 5 s after the chips; a port without a partner trains for 40-60 s,
@@ -478,6 +481,33 @@ def _glx_links_down() -> List[int]:
     return down
 
 
+def _glx_slow_links(present: dict) -> dict:
+    """{BDF: fault} of the chips whose PCIe link came back below GLX_MIN_LINK_SPEED or
+    with lanes missing. Reads the port above the chip, not the chip."""
+
+    def port_value(bdf, name):
+        chip = os.path.realpath(os.path.join(SYSFS_PCI, "devices", bdf))
+        with open(os.path.join(os.path.dirname(chip), name)) as f:
+            return float(f.read().split()[0])
+
+    deadline = time.monotonic() + GLX_LINK_SPEED_TIMEOUT_S
+    while True:
+        slow = {}
+        for bdf in present:
+            try:
+                speed = port_value(bdf, "current_link_speed")
+                width = port_value(bdf, "current_link_width")
+                if speed < GLX_MIN_LINK_SPEED or width < port_value(
+                    bdf, "max_link_width"
+                ):
+                    slow[bdf] = f"has a slow PCIe link ({speed} GT/s x{width:.0f})"
+            except (OSError, ValueError):  # no port above the chip, or "Unknown"
+                continue
+        if not slow or time.monotonic() >= deadline:
+            return slow
+        time.sleep(0.1)
+
+
 def _glx_silent_arcs(present: dict) -> List[str]:
     """BDFs of the chips whose ARC does not answer: tt-kmd's tt_heartbeat cannot be read
     or stands still. Not checked when no chip has that file (older tt-kmd).
@@ -587,8 +617,8 @@ def _rescan_pci() -> None:
 
 def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
     """One Galaxy reset, steps 1-6 of glx_6u_trays_reset. Returns the exit code: 0 when all
-    chips are back, took POST_RESET, their ARCs answer and their links are up. Names the
-    chips at fault."""
+    chips are back at full PCIe speed, took POST_RESET, their ARCs answer and their links
+    are up. Names the chips at fault."""
     if use_umd:
         device_ids = list(PCIDevice.enumerate_devices())
     else:
@@ -632,14 +662,14 @@ def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
         time.sleep(GLX_WORMHOLE_WAIT_S)
         timeout_s = GLX_LAST_RECOUNT_TIMEOUT_S
     known, present = _wait_for_glx_chips(timeout_s)
-    links_down = _glx_links_down() if link_reset else []
-    if links_down:
+    for _ in range(GLX_LINK_RESET_TRIES if link_reset else 0):
         # A weak link can miss one link reset and come back with a later one
-        print(f"Resetting the PCIe link of {len(links_down)} chip(s) that did not answer...")
-        for _ in range(GLX_LINK_RESET_TRIES):
-            links_down = parallel_reset_device_ioctl(
-                links_down, IoctlResetFlags.RESET_PCIE_LINK
-            )
+        slow = {} if wormhole else _glx_slow_links(present)
+        bad_links = _glx_links_down() + [present[bdf] for bdf in slow]
+        if not bad_links:
+            break
+        print(f"Resetting the PCIe link of {len(bad_links)} chip(s), down or slow...")
+        parallel_reset_device_ioctl(bad_links, IoctlResetFlags.RESET_PCIE_LINK)
         known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
     if len(known) < GLX_EXPECTED_CHIPS:
         # Not before the reset: that could bring back a hung chip and crash the host
@@ -666,7 +696,10 @@ def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
     faults = {}
     if not wormhole:
         took_reset = {b: i for b, i in present.items() if i not in post_reset_failed}
-        faults = dict.fromkeys(_glx_silent_arcs(took_reset), "ARC does not answer")
+        faults = _glx_slow_links(present)
+        faults.update(
+            dict.fromkeys(_glx_silent_arcs(took_reset), "ARC does not answer")
+        )
 
     ubb_bus_ids = constants.WH_UBB_BUS_IDS if wormhole else constants.BH_UBB_BUS_IDS
     if len(present) < GLX_EXPECTED_CHIPS:
@@ -719,12 +752,13 @@ def glx_6u_trays_reset(
     2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
     3. Recount every second until all 32 chips are back
        (config answers, driver bound, reset marker cleared), then reset the PCIe link of
-       chips that do not answer and rescan the bus if chips are off it
+       chips that do not answer or came back with a slow link, and rescan the bus if
+       chips are off it
     4. Perform POST_RESET ioctl on the chips that are back
-    5. Check that every chip's ARC heartbeat moves
+    5. Check every chip's PCIe speed and width, and that its ARC heartbeat moves
     6. Wait up to GLX_LINKS_TIMEOUT_S until every Ethernet link inside the box is up,
        then up to GLX_CABLE_LINKS_TIMEOUT_S for the cable ports still training
-       (Wormhole: wait 30 s before step 3 and skip steps 5 and 6)
+       (Wormhole: wait 30 s before step 3, skip the slow links and steps 5 and 6)
     7. If anything failed, start again, up to `tries` times
     8. Reinit all chips
     Exits GLX_EXIT_CHIPS_MISSING (4) naming each chip not back, by BDF and tray, when
