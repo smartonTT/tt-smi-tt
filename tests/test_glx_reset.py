@@ -46,7 +46,6 @@ class FakeDevice:
     beats = itertools.count()
     ports = {}  # chip: (port, its status, or an exception for the whole chip)
     stuck = {}  # chip: port whose firmware stands still
-    partners = {}  # (chip, port): chip on the other end; elsewhere in another box
 
     @classmethod
     def create(cls, index):
@@ -69,10 +68,6 @@ class FakeDevice:
 
     def noc_read32(self, x, y, addr):
         assert y == 25 and 20 <= x <= 29
-        if addr in (0x7CFD4, 0x7CFD8):
-            return self.index + 1
-        if addr in (0x7CFF4, 0x7CFF8):
-            return self.partners.get((self.index, x - 20), 99) + 1
         if addr == 0x7CC70:
             return 7 if self.stuck.get(self.index) == x - 20 else next(self.beats)
         assert addr == 0x7CC04
@@ -99,11 +94,7 @@ def fake_galaxy(tmp_path, monkeypatch):
     monkeypatch.setattr(reset, "_rescan_pci", lambda: None)
     monkeypatch.setattr(reset, "TTDevice", FakeDevice)
     monkeypatch.setattr(FakeDevice, "ports", {})
-    monkeypatch.setattr(FakeDevice, "partners", {})
     monkeypatch.setattr(FakeDevice, "stuck", {})
-    monkeypatch.setattr(
-        reset, "GLX_IN_BOX_CABLES_FILE", str(tmp_path / "cache" / "cables.json")
-    )
     ioctls = []
     monkeypatch.setattr(
         reset,
@@ -690,71 +681,6 @@ def test_waits_for_the_ethernet_links(
         assert ("Cable ports down" in out) == (states[-1] in (0, 2))
 
 
-def test_cable_inside_the_box_must_come_back_after_later_resets(
-    galaxy, monkeypatch, capsys
-):
-    # Chips 6 and 15 (07:00.0, 48:00.0) are cabled to each other at port 8; port 9 of
-    # chip 6 goes to another box
-    monkeypatch.setattr(FakeDevice, "partners", {(6, 8): 15, (15, 8): 6})
-    resets = []
-    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: resets.append(1))
-    monkeypatch.setattr(reset, "GLX_LINKS_TIMEOUT_S", 0)
-    monkeypatch.setattr(reset, "GLX_CABLE_LINKS_TIMEOUT_S", 0)
-
-    # Not known yet: only named
-    monkeypatch.setattr(FakeDevice, "ports", {6: (8, 2)})
-    assert run_reset() == 0
-    assert "'0000:07:00.0': [8]" in capsys.readouterr().out
-
-    monkeypatch.setattr(FakeDevice, "ports", {})
-    assert run_reset() == 0
-    assert reset._load_in_box_cables() == {("0000:07:00.0", 8), ("0000:48:00.0", 8)}
-
-    # Down in the first try only, then in every try
-    resets.clear()
-    monkeypatch.setattr(
-        reset,
-        "run_galaxy_ipmi_reset",
-        lambda: resets.append(1)
-        or FakeDevice.ports.update({6: (8, 2 if len(resets) == 1 else 1)}),
-    )
-    assert run_reset() == 0
-    assert len(resets) == 2
-    capsys.readouterr()
-    monkeypatch.setattr(
-        reset, "run_galaxy_ipmi_reset", lambda: FakeDevice.ports.update({6: (8, 2)})
-    )
-    assert run_reset() == 1
-    out = capsys.readouterr().out
-    assert "0000:07:00.0 (tray 1) has Ethernet port(s) [8] down" in out
-    assert f"delete {reset.GLX_IN_BOX_CABLES_FILE}" in out
-    assert reset._load_in_box_cables()  # a failed reset does not forget the cable
-
-    # The port to another box is still only named
-    monkeypatch.setattr(
-        reset, "run_galaxy_ipmi_reset", lambda: FakeDevice.ports.update({6: (9, 2)})
-    )
-    assert run_reset() == 0
-
-
-@pytest.mark.parametrize("content", ["", "{", "[1]", "null"])
-def test_broken_cable_list_is_ignored(galaxy, monkeypatch, content):
-    path = galaxy / "list.json"
-    path.write_text(content)
-    monkeypatch.setattr(reset, "GLX_IN_BOX_CABLES_FILE", str(path))
-    assert run_reset() == 0
-    assert reset._load_in_box_cables() == set()
-    assert path.read_text() == "[]"
-
-
-def test_cable_list_that_cannot_be_written_is_no_failure(galaxy, monkeypatch, capsys):
-    monkeypatch.setattr(
-        reset, "GLX_IN_BOX_CABLES_FILE", str(galaxy / "dev" / "0" / "cables.json")
-    )
-    assert run_reset() == 0
-    assert "were not saved" in capsys.readouterr().out
-
-
 def test_arc_that_starts_after_post_reset_is_set_up_again_without_a_tray_reset(
     fake_galaxy, monkeypatch
 ):
@@ -780,21 +706,6 @@ def test_arc_that_starts_after_post_reset_is_set_up_again_without_a_tray_reset(
     assert again == [flags.USER_RESET, flags.RESET_PCIE_LINK, flags.POST_RESET]
 
 
-def test_chip_that_dies_while_the_cables_are_saved_is_named(
-    galaxy, monkeypatch, capsys
-):
-    monkeypatch.setattr(FakeDevice, "partners", {(9, 8): reset.ALL_ONES - 1})
-    assert run_reset() == 1
-    assert "0000:42:00.0 (tray 2) stopped answering" in capsys.readouterr().out
-    assert reset._load_in_box_cables() == set()
-
-
-def test_port_without_a_partner_id_does_not_stop_the_save(galaxy, monkeypatch):
-    monkeypatch.setattr(FakeDevice, "partners", {(9, 8): -1, (6, 8): 15, (15, 8): 6})
-    assert run_reset() == 0
-    assert len(reset._load_in_box_cables()) == 2
-
-
 @pytest.mark.parametrize("moves_again", (True, False))
 def test_port_that_is_up_but_whose_firmware_stands_still_counts_as_down(
     galaxy, monkeypatch, capsys, moves_again
@@ -813,3 +724,15 @@ def test_port_that_is_up_but_whose_firmware_stands_still_counts_as_down(
     assert len(waits) == moves_again
     out = capsys.readouterr().out
     assert ("0000:08:00.0 (tray 1) has Ethernet port(s) [7] down" in out) != moves_again
+
+
+def test_cable_port_whose_firmware_stands_still_is_only_named(
+    galaxy, monkeypatch, capsys
+):
+    monkeypatch.setattr(FakeDevice, "stuck", {7: 8})
+    monkeypatch.setattr(reset, "GLX_LINKS_TIMEOUT_S", 0)
+    resets = []
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: resets.append(1))
+    assert run_reset() == 0
+    assert len(resets) == 1
+    assert "'0000:08:00.0': [8]" in capsys.readouterr().out
