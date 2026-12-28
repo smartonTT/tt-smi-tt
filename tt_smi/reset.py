@@ -10,7 +10,9 @@ Device-selection parsing for ``-r`` / ``--reset`` lives in
 
 import datetime
 import glob
+import json
 import os
+import platform
 import subprocess
 import sys
 import time
@@ -76,6 +78,9 @@ GLX_CABLE_LINKS_TIMEOUT_S = 10
 ETH_CORES = [(x, 25) for x in range(20, 30)]
 ETH_PORT_STATUS_ADDR = 0x7CC04
 ETH_TRAINING, ETH_UP, ETH_FAILED = 0, 1, 2  # 3 = not connected
+# Two words each: the unique id of a port's own chip and of the chip it is linked to
+ETH_LOCAL_CHIP_ADDR = 0x7CFD4
+ETH_REMOTE_CHIP_ADDR = 0x7CFF4
 # Ports of a Blackhole Galaxy tray that go to a cable connector, by ASIC (1-8, the last
 # digit of the PCI bus). The other ports are wired to a chip in the same box.
 # From UBB_BLACKHOLE in tt-metal's tools/scaleout/board/board.cpp.
@@ -90,6 +95,11 @@ GLX_CABLE_PORTS = {
     8: (8, 9),
 }
 GLX_ANY_CABLE_PORT = (0, 1, 2, 3, 8, 9)  # chip at an unexpected bus address
+# The cable ports that were linked to a chip in the same box after the last good reset.
+# By host name: a home directory can be shared between hosts.
+GLX_IN_BOX_CABLES_FILE = os.path.expanduser(
+    f"~/.cache/tt-smi/glx_in_box_cables_{platform.node()}.json"
+)
 SYSFS_PCI = "/sys/bus/pci"
 DEV_TENSTORRENT = "/dev/tenstorrent"
 
@@ -526,9 +536,9 @@ def _glx_not_restored(present: dict) -> List[str]:
     return off
 
 
-def _glx_silent_arcs(present: dict) -> List[str]:
-    """BDFs of the chips whose ARC does not answer: its heartbeat cannot be read or stands
-    still. It comes from tt-kmd's tt_heartbeat, or from UMD for a chip without that file:
+def _glx_silent_arcs(present: dict) -> tuple:
+    """(BDFs of the chips whose ARC does not answer: its heartbeat cannot be read or stands
+    still, those of them that read all ones). The heartbeat comes from tt-kmd's tt_heartbeat, or from UMD for a chip without that file:
     an older tt-kmd, or the ARC hung while the driver was loading.
     A chip that reads all ones is not read again: that could crash the host."""
     dead = set()
@@ -559,7 +569,7 @@ def _glx_silent_arcs(present: dict) -> List[str]:
     while True:
         silent = [b for b in silent if heartbeat(b) in (first[b], "unreadable")]
         if not silent or time.monotonic() >= deadline:
-            return sorted(silent)
+            return sorted(silent), dead
         time.sleep(0.1)
 
 
@@ -581,15 +591,62 @@ def _glx_eth_ports(present: dict) -> tuple:
     return ports, None
 
 
+def _glx_cable_ports(bdf: str) -> tuple:
+    return GLX_CABLE_PORTS.get(int(bdf.split(":")[1], 16) & 0xF, GLX_ANY_CABLE_PORT)
+
+
+def _load_in_box_cables() -> set:
+    """The (BDF, port) pairs in GLX_IN_BOX_CABLES_FILE, none without a readable file."""
+    try:
+        with open(GLX_IN_BOX_CABLES_FILE) as f:
+            return {(bdf, port) for bdf, port in json.load(f)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _save_in_box_cables(present: dict, ports: dict) -> str:
+    """Write GLX_IN_BOX_CABLES_FILE from the ports that are up now. Returns "", or the BDF
+    of a chip that stopped answering."""
+    chips, partners = set(), {}
+    for bdf, index in present.items():
+        up = [p for p in range(len(ETH_CORES)) if ports.get((bdf, p)) == ETH_UP]
+        reads = [(p, ETH_REMOTE_CHIP_ADDR) for p in up if p in _glx_cable_ports(bdf)]
+        try:
+            device = TTDevice.create(index)
+            for port, addr in [(up[0], ETH_LOCAL_CHIP_ADDR), *reads]:
+                chip = [device.noc_read32(*ETH_CORES[port], addr + i) for i in (0, 4)]
+                if ALL_ONES in chip:
+                    return bdf
+                if addr == ETH_LOCAL_CHIP_ADDR:
+                    chips.add(tuple(chip))
+                elif any(chip):
+                    partners[bdf, port] = tuple(chip)
+        except Exception:
+            return bdf
+    try:
+        os.makedirs(os.path.dirname(GLX_IN_BOX_CABLES_FILE), exist_ok=True)
+        with open(GLX_IN_BOX_CABLES_FILE, "w") as f:
+            json.dump(sorted(p for p, chip in partners.items() if chip in chips), f)
+    except OSError as e:
+        print(
+            CMD_LINE_COLOR.YELLOW,
+            f"Warning: the cables inside this box were not saved: {e}. Continuing...",
+            CMD_LINE_COLOR.ENDC,
+        )
+    return ""
+
+
 def _wait_for_glx_links(present: dict) -> dict:
     """Wait until every port to a chip in this box is up, and up to
     GLX_CABLE_LINKS_TIMEOUT_S more until no cable port is training.
     Returns {BDF: fault} of the chips with in-box ports still down, or at once of the
     first chip that stops answering: reading a hung chip can crash the host. For the same
-    reason it is not known which cable ports were up before the reset; one that is down
-    is no failure: it may have no partner.
+    reason the cable ports are not read before the reset: those that go to a chip in this
+    box are known from the last good reset. Another one that is down is no failure: it may
+    have no partner.
     """
     print("Waiting for the Ethernet links...")
+    in_box_cables = _load_in_box_cables()
     deadline = time.monotonic() + GLX_LINKS_TIMEOUT_S
     in_box_up = False
     while True:
@@ -598,12 +655,10 @@ def _wait_for_glx_links(present: dict) -> dict:
             return {lost: "stopped answering"}
         in_box, cables, training = {}, {}, False
         for bdf in sorted(present):
-            cable_ports = GLX_CABLE_PORTS.get(
-                int(bdf.split(":")[1], 16) & 0xF, GLX_ANY_CABLE_PORT
-            )
+            cable_ports = _glx_cable_ports(bdf)
             for port in range(len(ETH_CORES)):
                 status = now.get((bdf, port), ETH_TRAINING)
-                if port not in cable_ports:
+                if port not in cable_ports or (bdf, port) in in_box_cables:
                     if status != ETH_UP:
                         in_box.setdefault(bdf, []).append(port)
                 elif status in (ETH_TRAINING, ETH_FAILED):
@@ -616,6 +671,14 @@ def _wait_for_glx_links(present: dict) -> dict:
             print(f"Ethernet ports up: {list(now.values()).count(ETH_UP)}")
             if cables:
                 print(f"Cable ports down (no partner, or a cable to check): {cables}")
+            if not in_box:
+                lost = _save_in_box_cables(present, now)
+                return {lost: "stopped answering"} if lost else {}
+            if any((b, p) in in_box_cables for b in in_box for p in in_box[b]):
+                print(
+                    "A cable inside this box is down. If it was removed on purpose, "
+                    f"delete {GLX_IN_BOX_CABLES_FILE}"
+                )
             return {b: f"has Ethernet port(s) {p} down" for b, p in in_box.items()}
         time.sleep(0.5)
 
@@ -715,23 +778,36 @@ def _glx_reset_once(known_before: dict, timeout_s: int) -> int:
     post_reset_failed = parallel_reset_device_ioctl(
         sorted(present.values()), IoctlResetFlags.POST_RESET
     )
+    faults = {}
+    if not wormhole:
+
+        def silent_arcs(chips):
+            off = _glx_not_restored(chips)
+            faults.update(dict.fromkeys(off, "was not set up again by the driver"))
+            skip = [*off, *(b for b in chips if chips[b] in post_reset_failed)]
+            return _glx_silent_arcs({b: chips[b] for b in chips if b not in skip})
+
+        silent, dead = silent_arcs(present)
+        again = {bdf: present[bdf] for bdf in silent if bdf not in dead}
+        if again and link_reset:
+            # POST_RESET can come before a chip's ARC runs. tt-kmd then leaves the chip half
+            # set up; only a new USER_RESET, link reset and POST_RESET set it up again.
+            print(f"The ARC of {len(again)} chip(s) does not answer, trying again...")
+            ids = list(again.values())
+            parallel_reset_device_ioctl(ids, IoctlResetFlags.USER_RESET)
+            parallel_reset_device_ioctl(ids, IoctlResetFlags.RESET_PCIE_LINK)
+            post_reset_failed += parallel_reset_device_ioctl(
+                ids, IoctlResetFlags.POST_RESET
+            )
+            silent = [*dead, *silent_arcs(again)[0]]
+        faults.update(dict.fromkeys(silent, "ARC does not answer"))
+        faults.update(_glx_slow_links(present))
     for interface_id in post_reset_failed:
         print(
             CMD_LINE_COLOR.RED,
             f"Error: POST_RESET failed for device /dev/tenstorrent/{interface_id}.",
             CMD_LINE_COLOR.ENDC,
         )
-    faults = {}
-    if not wormhole:
-        faults = _glx_slow_links(present)
-        off = _glx_not_restored(present)
-        faults.update(dict.fromkeys(off, "was not set up again by the driver"))
-        readable = {
-            b: i
-            for b, i in present.items()
-            if b not in off and i not in post_reset_failed
-        }
-        faults.update(dict.fromkeys(_glx_silent_arcs(readable), "ARC does not answer"))
 
     ubb_bus_ids = constants.WH_UBB_BUS_IDS if wormhole else constants.BH_UBB_BUS_IDS
     if len(present) < GLX_EXPECTED_CHIPS:
@@ -787,9 +863,11 @@ def glx_6u_trays_reset(
        chips that do not answer or came back with a slow link, and rescan the bus if
        chips are off it
     4. Perform POST_RESET ioctl on the chips that are back
-    5. Check every chip's PCIe speed and width, and that its ARC heartbeat moves
+    5. Check that every chip's ARC heartbeat moves (a chip whose ARC does not answer gets
+       one more USER_RESET, link reset and POST_RESET), and its PCIe speed and width
     6. Wait up to GLX_LINKS_TIMEOUT_S until every Ethernet link inside the box is up,
-       then up to GLX_CABLE_LINKS_TIMEOUT_S for the cable ports still training
+       then up to GLX_CABLE_LINKS_TIMEOUT_S for the cable ports still training. A cable
+       port linked to a chip in the same box after the last good reset counts as inside
        (Wormhole: wait 30 s before step 3, skip the slow links and steps 5 and 6)
     7. If anything failed, start again, up to `tries` times
     8. Reinit all chips
