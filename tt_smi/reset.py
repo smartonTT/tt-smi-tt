@@ -8,6 +8,7 @@ Device-selection parsing for ``-r`` / ``--reset`` lives in
 :mod:`tt_smi.device_input`; this module focuses on the reset mechanism itself.
 """
 
+import datetime
 import glob
 import os
 import subprocess
@@ -508,9 +509,24 @@ def _glx_slow_links(present: dict) -> dict:
         time.sleep(0.1)
 
 
+def _glx_not_restored(present: dict) -> List[str]:
+    """BDFs of the chips whose memory space is off (PCI_COMMAND bit 1): POST_RESET does
+    not turn it on for a chip that did not take USER_RESET. Such a chip cannot be read."""
+    off = []
+    for bdf in present:
+        try:
+            with open(os.path.join(SYSFS_PCI, "devices", bdf, "config"), "rb") as f:
+                if not f.read(6)[4] & 2:
+                    off.append(bdf)
+        except (OSError, IndexError):
+            off.append(bdf)
+    return off
+
+
 def _glx_silent_arcs(present: dict) -> List[str]:
     """BDFs of the chips whose ARC does not answer: tt-kmd's tt_heartbeat cannot be read
-    or stands still. Not checked when no chip has that file (older tt-kmd).
+    or stands still. A chip has no such file with an older tt-kmd, or when its ARC hung
+    while the driver was loading: then UMD waits for its firmware instead.
     A chip that reads all ones is not read again: that could crash the host."""
     dead = set()
 
@@ -529,12 +545,20 @@ def _glx_silent_arcs(present: dict) -> List[str]:
             return "unreadable" if os.path.exists(path) else None
 
     first = {bdf: heartbeat(bdf) for bdf in present}
-    silent = list(present) if any(first.values()) else []
+    not_ready = []
+    for bdf in [b for b in present if first[b] is None]:
+        try:
+            TTDevice.create(present[bdf]).init_tt_device(
+                datetime.timedelta(seconds=GLX_ARC_TIMEOUT_S)
+            )
+        except Exception:
+            not_ready.append(bdf)
+    silent = [b for b in present if first[b] is not None]
     deadline = time.monotonic() + GLX_ARC_TIMEOUT_S
     while silent and time.monotonic() < deadline:
         time.sleep(0.1)
         silent = [b for b in silent if heartbeat(b) in (first[b], "unreadable", None)]
-    return sorted(silent)
+    return sorted(silent + not_ready)
 
 
 def _glx_eth_ports(present: dict) -> tuple:
@@ -599,7 +623,7 @@ def _rescan_pci() -> None:
     # Not subprocess.run: after its timeout it waits for the process, and one stuck in
     # the kernel cannot be killed
     rescan = subprocess.Popen(
-        ["sudo", "tee", f"{SYSFS_PCI}/rescan"],
+        ["sudo", "-n", "tee", f"{SYSFS_PCI}/rescan"],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -607,22 +631,23 @@ def _rescan_pci() -> None:
     )
     try:
         rescan.communicate("1", timeout=GLX_RESCAN_WRITE_TIMEOUT_S)
+        fault = "failed (is sudo tee allowed?)" if rescan.returncode else ""
     except subprocess.TimeoutExpired:
+        fault = f"not done after {GLX_RESCAN_WRITE_TIMEOUT_S} s"
+    if fault:
         print(
             CMD_LINE_COLOR.YELLOW,
-            f"Warning: PCI rescan not done after {GLX_RESCAN_WRITE_TIMEOUT_S} s. Continuing...",
+            f"Warning: PCI rescan {fault}. Continuing...",
             CMD_LINE_COLOR.ENDC,
         )
 
 
-def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
+def _glx_reset_once(known_before: dict, timeout_s: int) -> int:
     """One Galaxy reset, steps 1-6 of glx_6u_trays_reset. Returns the exit code: 0 when all
     chips are back at full PCIe speed, took POST_RESET, their ARCs answer and their links
     are up. Names the chips at fault."""
-    if use_umd:
-        device_ids = list(PCIDevice.enumerate_devices())
-    else:
-        device_ids = pci_scan()
+    # Not from UMD: with TT_VISIBLE_DEVICES set it leaves chips out, but all are reset
+    device_ids = sorted(int(n) for n in os.listdir(DEV_TENSTORRENT) if n.isdigit())
 
     link_reset = should_use_secondary_bus_reset(True)
     if link_reset:
@@ -695,11 +720,15 @@ def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
         )
     faults = {}
     if not wormhole:
-        took_reset = {b: i for b, i in present.items() if i not in post_reset_failed}
         faults = _glx_slow_links(present)
-        faults.update(
-            dict.fromkeys(_glx_silent_arcs(took_reset), "ARC does not answer")
-        )
+        off = _glx_not_restored(present)
+        faults.update(dict.fromkeys(off, "was not set up again by the driver"))
+        readable = {
+            b: i
+            for b, i in present.items()
+            if b not in off and i not in post_reset_failed
+        }
+        faults.update(dict.fromkeys(_glx_silent_arcs(readable), "ARC does not answer"))
 
     ubb_bus_ids = constants.WH_UBB_BUS_IDS if wormhole else constants.BH_UBB_BUS_IDS
     if len(present) < GLX_EXPECTED_CHIPS:
@@ -798,7 +827,6 @@ def glx_6u_trays_reset(
     for attempt in range(1, tries + 1):
         last = attempt == tries
         code = _glx_reset_once(
-            use_umd,
             known_before,
             GLX_LAST_RECOUNT_TIMEOUT_S if last else GLX_RECOUNT_TIMEOUT_S,
         )

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the chip recount in tt-smi -glx_reset (sysfs and ioctls faked, no hardware)."""
 
+import datetime
 import os
 import shutil
 import time
@@ -16,8 +17,9 @@ GALAXY_BDFS = [
     for base in (0x00, 0x40, 0x80, 0xC0)
     for i in range(1, 9)
 ]
-# PCI_COMMAND (config bytes 4-5): bit 6 is tt-kmd's reset marker, set by USER_RESET.
-CMD_CLEAR = b"\x00\x00"
+# PCI_COMMAND (config bytes 4-5): bit 6 is tt-kmd's reset marker, set by USER_RESET;
+# bit 1 (memory space) is on again once tt-kmd restored the chip.
+CMD_CLEAR = b"\x06\x04"
 CMD_MARKER = b"\x40\x00"
 
 
@@ -50,6 +52,9 @@ class FakeDevice:
             raise device.status
         return device
 
+    def init_tt_device(self, timeout):
+        assert isinstance(timeout, datetime.timedelta)  # an int is a TypeError in UMD
+
     def noc_read32(self, x, y, addr):
         assert (y, addr) == (25, 0x7CC04) and 20 <= x <= 29
         return self.status if x - 20 == self.port else 1
@@ -65,7 +70,6 @@ def fake_galaxy(tmp_path, monkeypatch):
         (tmp_path / "dev" / str(index)).touch()
     monkeypatch.setattr(reset, "SYSFS_PCI", str(tmp_path))
     monkeypatch.setattr(reset, "DEV_TENSTORRENT", str(tmp_path / "dev"))
-    monkeypatch.setattr(reset, "pci_scan", lambda: list(range(32)))
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda *a: None)
     monkeypatch.setattr(reset, "should_use_secondary_bus_reset", lambda g: False)
     monkeypatch.setattr(reset, "GLX_RECOUNT_TIMEOUT_S", 0)
@@ -269,7 +273,8 @@ def test_no_chip_is_opened_before_the_reset(galaxy, monkeypatch):
     )
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: steps.append("reset"))
     assert run_reset() == 0
-    assert steps == ["reset"] + ["open"] * 32
+    assert steps[0] == "reset"
+    assert set(steps[1:]) == {"open"}
 
 
 @pytest.mark.parametrize("answer", [RuntimeError("hung"), 0xFFFFFFFF])
@@ -281,6 +286,7 @@ def test_chip_that_dies_in_the_link_wait_is_not_read_again(
     monkeypatch.setattr(
         FakeDevice, "create", lambda index: opened.append(index) or create(index)
     )
+    monkeypatch.setattr(reset, "_glx_silent_arcs", lambda present: [])
     FakeDevice.ports[3] = 8, 0  # a cable port in training: keeps the wait going
 
     def die(_):
@@ -352,14 +358,59 @@ def test_chip_already_off_the_bus_before_the_reset_is_named(
     assert len(post_reset_ids()[0]) == 31
 
 
-def test_chip_without_heartbeat_file_is_silent_when_others_have_one(
-    galaxy, monkeypatch, capsys
+@pytest.mark.parametrize("with_file", (0, 31))
+@pytest.mark.parametrize("answers", (True, False))
+def test_chip_without_heartbeat_file_is_asked_through_umd(
+    galaxy, monkeypatch, capsys, with_file, answers
 ):
-    monkeypatch.setattr(reset.time, "sleep", beat_function(galaxy, GALAXY_BDFS[:31]))
-    assert run_reset() == 1
+    # tt-kmd adds the file only when it loads, and only for a chip whose ARC answers then
+    beat = beat_function(galaxy, GALAXY_BDFS[:with_file])
+    monkeypatch.setattr(reset.time, "sleep", beat)
+
+    def init(device, timeout):
+        if not answers:
+            raise RuntimeError("ARC did not start")
+
+    monkeypatch.setattr(FakeDevice, "init_tt_device", init)
+    assert run_reset() == int(not answers)
     out = capsys.readouterr().out
-    assert f"chip {GALAXY_BDFS[31]} (tray 3) ARC does not answer" in out
-    assert out.count("ARC does not answer") == reset.GLX_RESET_TRIES
+    silent = 0 if answers else 32 - with_file
+    assert out.count("ARC does not answer") == silent * reset.GLX_RESET_TRIES
+
+
+def test_every_chip_is_reset_when_umd_sees_only_some(fake_galaxy, monkeypatch):
+    # TT_VISIBLE_DEVICES hides chips from UMD, but the tray reset hits them all
+    monkeypatch.setattr(reset.PCIDevice, "enumerate_devices", lambda: [3])
+    with pytest.raises(SystemExit) as exc:
+        reset.glx_6u_trays_reset(reinit=False, print_status=False, use_umd=True)
+    assert exc.value.code == 0
+    everyone = list(range(32))
+    assert fake_galaxy[1] == [
+        (reset.IoctlResetFlags.USER_RESET, everyone),
+        (reset.IoctlResetFlags.POST_RESET, everyone),
+    ]
+
+
+def test_chip_the_driver_did_not_restore_is_not_read(galaxy, monkeypatch, capsys):
+    config = galaxy / "devices/0000:42:00.0/config"
+    config.write_bytes(b"\x52\x1e\x40\xb1\x00\x00")
+    opened = []
+    create = FakeDevice.create
+    monkeypatch.setattr(FakeDevice, "create", lambda i: opened.append(i) or create(i))
+    with pytest.raises(SystemExit) as exc:
+        reset.glx_6u_trays_reset(reinit=False, tries=1)
+    assert exc.value.code == 1
+    assert sorted(opened) == sorted(set(range(32)) - {9})
+    assert "chip 0000:42:00.0 (tray 2) was not set up" in capsys.readouterr().out
+
+
+def test_failed_rescan_is_reported(monkeypatch, tmp_path, capsys):
+    sudo = tmp_path / "sudo"
+    sudo.write_text("#!/bin/sh\nexit 1\n")
+    sudo.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    reset._rescan_pci()
+    assert "PCI rescan failed" in capsys.readouterr().out
 
 
 def fake_link_resets(monkeypatch, on_link_reset):

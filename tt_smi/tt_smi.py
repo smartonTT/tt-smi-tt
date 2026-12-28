@@ -120,7 +120,7 @@ def parse_args():
         default=3,
         type=int,
         choices=(1, 2, 3),
-        help="How often -glx_reset resets at most until every chip is back (default: 3)",
+        help="How often -glx_reset resets at most until every check passes (default: 3)",
     )
     parser.add_argument(
         "-glx_reset_auto",
