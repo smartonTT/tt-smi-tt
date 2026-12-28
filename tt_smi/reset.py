@@ -59,6 +59,8 @@ GLX_RECOUNT_TIMEOUT_S = 15
 GLX_LAST_RECOUNT_TIMEOUT_S = 120
 GLX_WORMHOLE_WAIT_S = 30  # Wormhole firmware boots slower: up to 90 s on a Galaxy
 GLX_RESCAN_TIMEOUT_S = 5
+GLX_RESCAN_WRITE_TIMEOUT_S = 30  # the rescan itself can block in the kernel
+ALL_ONES = 0xFFFFFFFF  # what a read of a dead chip returns
 GLX_ARC_TIMEOUT_S = 3  # a running ARC moves its heartbeat about 10 times a second
 # Links are up about 5 s after the chips; a port without a partner trains for 40-60 s,
 # so cable ports get only 10 s more once the links inside the box are up.
@@ -478,13 +480,21 @@ def _glx_links_down() -> List[int]:
 
 def _glx_silent_arcs(present: dict) -> List[str]:
     """BDFs of the chips whose ARC does not answer: tt-kmd's tt_heartbeat cannot be read
-    or stands still. Not checked when no chip has that file (older tt-kmd)."""
+    or stands still. Not checked when no chip has that file (older tt-kmd).
+    A chip that reads all ones is not read again: that could crash the host."""
+    dead = set()
 
     def heartbeat(bdf):
+        if bdf in dead:
+            return "unreadable"
         path = f"{SYSFS_PCI}/devices/{bdf}/tenstorrent/tenstorrent!{present[bdf]}/tt_heartbeat"
         try:
             with open(path) as f:
-                return f.read()
+                value = f.read()
+            if value.strip() != str(ALL_ONES):
+                return value
+            dead.add(bdf)
+            return "unreadable"
         except OSError:
             return "unreadable" if os.path.exists(path) else None
 
@@ -497,33 +507,39 @@ def _glx_silent_arcs(present: dict) -> List[str]:
     return sorted(silent)
 
 
-def _glx_eth_ports(present: dict) -> dict:
-    """{(BDF, port): port status} of every Ethernet port that can be read (Blackhole)."""
+def _glx_eth_ports(present: dict) -> tuple:
+    """({(BDF, port): port status} of the Ethernet ports (Blackhole), None), or as soon as
+    a chip fails or reads all ones: (the ports so far, BDF of that chip)."""
     ports = {}
     for bdf, index in present.items():
         try:
             device = TTDevice.create(index)
             for port, (x, y) in enumerate(ETH_CORES):
                 status = device.noc_read32(x, y, ETH_PORT_STATUS_ADDR)
+                if status == ALL_ONES:
+                    return ports, bdf
                 if status <= 3:
                     ports[bdf, port] = status
-        except Exception:  # not readable: left out
-            continue
-    return ports
+        except Exception:
+            return ports, bdf
+    return ports, None
 
 
 def _wait_for_glx_links(present: dict) -> dict:
     """Wait until every port to a chip in this box is up, and up to
     GLX_CABLE_LINKS_TIMEOUT_S more until no cable port is training.
-    Returns the in-box ports still down: {BDF: [ports]}. A cable port that is down is no
-    failure: it may have no partner. (Which ones were up before the reset is not known:
-    reading a hung chip can crash the host.)
+    Returns {BDF: fault} of the chips with in-box ports still down, or at once of the
+    first chip that stops answering: reading a hung chip can crash the host. For the same
+    reason it is not known which cable ports were up before the reset; one that is down
+    is no failure: it may have no partner.
     """
     print("Waiting for the Ethernet links...")
     deadline = time.monotonic() + GLX_LINKS_TIMEOUT_S
     in_box_up = False
     while True:
-        now = _glx_eth_ports(present)
+        now, lost = _glx_eth_ports(present)
+        if lost:
+            return {lost: "stopped answering"}
         in_box, cables, training = {}, {}, False
         for bdf in sorted(present):
             cable_ports = GLX_CABLE_PORTS.get(
@@ -544,18 +560,29 @@ def _wait_for_glx_links(present: dict) -> dict:
             print(f"Ethernet ports up: {list(now.values()).count(ETH_UP)}")
             if cables:
                 print(f"Cable ports down (no partner, or a cable to check): {cables}")
-            return in_box
+            return {b: f"has Ethernet port(s) {p} down" for b, p in in_box.items()}
         time.sleep(0.5)
 
 
 def _rescan_pci() -> None:
     """Let the kernel look for chips that are off the bus: a reset alone does not add them back."""
-    subprocess.run(
+    # Not subprocess.run: after its timeout it waits for the process, and one stuck in
+    # the kernel cannot be killed
+    rescan = subprocess.Popen(
         ["sudo", "tee", f"{SYSFS_PCI}/rescan"],
-        input="1",
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         text=True,
     )
+    try:
+        rescan.communicate("1", timeout=GLX_RESCAN_WRITE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        print(
+            CMD_LINE_COLOR.YELLOW,
+            f"Warning: PCI rescan not done after {GLX_RESCAN_WRITE_TIMEOUT_S} s. Continuing...",
+            CMD_LINE_COLOR.ENDC,
+        )
 
 
 def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
@@ -638,7 +665,8 @@ def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
         )
     faults = {}
     if not wormhole:
-        faults = dict.fromkeys(_glx_silent_arcs(present), "ARC does not answer")
+        took_reset = {b: i for b, i in present.items() if i not in post_reset_failed}
+        faults = dict.fromkeys(_glx_silent_arcs(took_reset), "ARC does not answer")
 
     ubb_bus_ids = constants.WH_UBB_BUS_IDS if wormhole else constants.BH_UBB_BUS_IDS
     if len(present) < GLX_EXPECTED_CHIPS:
@@ -654,8 +682,7 @@ def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
         for bdf in sorted(set(known) - set(present)):
             faults[bdf] = "did not come back (or kept its reset marker)"
     elif not (wormhole or faults or post_reset_failed):
-        for bdf, ports in _wait_for_glx_links(present).items():
-            faults[bdf] = f"has Ethernet port(s) {ports} down"
+        faults = _wait_for_glx_links(present)
     for bdf, fault in faults.items():
         tray_bus = int(bdf.split(":")[1], 16) & 0xF0
         tray = next((t for t, base in ubb_bus_ids.items() if base == tray_bus), "?")

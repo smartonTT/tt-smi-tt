@@ -4,6 +4,7 @@
 
 import os
 import shutil
+import time
 
 import pytest
 
@@ -270,6 +271,65 @@ def test_no_chip_is_opened_before_the_reset(galaxy, monkeypatch):
     assert steps == ["reset"] + ["open"] * 32
 
 
+@pytest.mark.parametrize("answer", [RuntimeError("hung"), 0xFFFFFFFF])
+def test_chip_that_dies_in_the_link_wait_is_not_read_again(
+    galaxy, monkeypatch, capsys, answer
+):
+    opened = []
+    create = FakeDevice.create
+    monkeypatch.setattr(
+        FakeDevice, "create", lambda index: opened.append(index) or create(index)
+    )
+    FakeDevice.ports[3] = 8, 0  # a cable port in training: keeps the wait going
+
+    def die(_):
+        FakeDevice.ports[9] = 8, answer
+
+    monkeypatch.setattr(reset.time, "sleep", die)
+    with pytest.raises(SystemExit) as exc:
+        reset.glx_6u_trays_reset(reinit=False, tries=1)
+    assert exc.value.code == 1
+    assert opened == list(range(32)) + list(range(10))
+    assert "chip 0000:42:00.0 (tray 2) stopped answering" in capsys.readouterr().out
+
+
+def test_dead_chips_heartbeat_is_not_read_again(galaxy, monkeypatch):
+    present = {bdf: i for i, bdf in enumerate(GALAXY_BDFS)}
+    beat = beat_function(galaxy, GALAXY_BDFS)
+    dead = galaxy / "devices/0000:42:00.0/tenstorrent/tenstorrent!9/tt_heartbeat"
+    dead.write_text("4294967295\n")
+    # moves all: a second read of the dead chip would count it as alive
+    monkeypatch.setattr(reset.time, "sleep", beat)
+    assert reset._glx_silent_arcs(present) == ["0000:42:00.0"]
+
+
+def test_chip_that_failed_post_reset_is_not_read(galaxy, monkeypatch):
+    monkeypatch.setattr(
+        reset,
+        "parallel_reset_device_ioctl",
+        lambda ids, flag: [9] if flag == reset.IoctlResetFlags.POST_RESET else [],
+    )
+    read = []
+    monkeypatch.setattr(reset, "_glx_silent_arcs", lambda p: read.extend(p) or [])
+    monkeypatch.setattr(FakeDevice, "create", lambda i: pytest.fail("chip opened"))
+    with pytest.raises(SystemExit) as exc:
+        reset.glx_6u_trays_reset(reinit=False, tries=1)
+    assert exc.value.code == 1
+    assert sorted(read) == sorted(set(GALAXY_BDFS) - {"0000:42:00.0"})
+
+
+def test_blocked_rescan_does_not_block_the_reset(monkeypatch, tmp_path, capsys):
+    sudo = tmp_path / "sudo"
+    sudo.write_text("#!/bin/sh\nexec sleep 5\n")
+    sudo.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(reset, "GLX_RESCAN_WRITE_TIMEOUT_S", 0.2)
+    start = time.monotonic()
+    reset._rescan_pci()
+    assert time.monotonic() - start < 3
+    assert "PCI rescan not done" in capsys.readouterr().out
+
+
 def test_tries_limits_the_resets(galaxy, monkeypatch):
     shutil.rmtree(galaxy / "devices" / "0000:86:00.0")
     resets = []
@@ -402,12 +462,11 @@ def test_chips_back_at_other_addresses_are_not_missing(galaxy, monkeypatch):
         (5, [0, 0, 1], 0, 1),
         (5, [0, 2], 1, 3),
         (5, [0, 3], 1, 3),
-        (5, [RuntimeError("hung")], 1, 3),
         # Port 8 goes to a cable: waited for while it trains, but down is no fault
         (8, [0, 0, 1], 0, 1),
         (8, [0, 2], 0, 1),
         (8, [0, 3], 0, 1),
-        (8, [0xFFFFFFFF, 1], 0, 1),
+        (8, [99, 1], 0, 1),
         (8, [0], 0, 1),
     ],
 )
