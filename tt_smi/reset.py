@@ -93,6 +93,7 @@ GLX_CABLE_PORTS = {
 GLX_ANY_CABLE_PORT = (0, 1, 2, 3, 8, 9)  # chip at an unexpected bus address
 SYSFS_PCI = "/sys/bus/pci"
 DEV_TENSTORRENT = "/dev/tenstorrent"
+PROC_TENSTORRENT = "/proc/driver/tenstorrent"
 
 
 def _ipmi_output_is_param_out_of_range(output: str) -> bool:
@@ -665,51 +666,47 @@ def _rescan_pci() -> None:
         )
 
 
-def _glx_iommu_type(bdf: str) -> str:
-    """The IOMMU type of the chip, empty without an IOMMU."""
-    try:
-        with open(f"{SYSFS_PCI}/devices/{bdf}/iommu_group/type") as f:
-            return f.read().strip()
-    except OSError:
-        return ""
-
-
-def _set_glx_iommu_type(bdf: str, iommu_type: str) -> str:
-    """Returns the fault, "" if there is none."""
-    # The kernel changes the type only while no driver holds the chip
-    try:
-        fault = _write_sysfs_pci("drivers/tenstorrent/unbind", bdf)
-        fault = fault or _write_sysfs_pci(f"devices/{bdf}/iommu_group/type", iommu_type)
-    finally:
-        bind_fault = _write_sysfs_pci("drivers/tenstorrent/bind", bdf)
-    return fault or bind_fault
-
-
-def _glx_match_iommu_types() -> bool:
-    """A chip that a rescan added back has the kernel's default IOMMU type. If the host had
-    set a DMA type at boot, workloads cannot run on the mix: set it on that chip again.
-    Returns False if that failed."""
-    types = {bdf: _glx_iommu_type(bdf) for bdf in sorted(_glx_chips()[1])}
+def _glx_odd_iommu_types() -> tuple:
+    """(the DMA type that the host set on its chips or "", the chips with another IOMMU
+    type). A chip that a rescan adds back has the kernel's default type instead, and
+    workloads cannot run on the mix."""
+    types = {}
+    for bdf in sorted(_glx_chips()[0]):
+        try:
+            with open(f"{SYSFS_PCI}/devices/{bdf}/iommu_group/type") as f:
+                types[bdf] = f.read().strip()
+        except OSError:
+            types[bdf] = ""
     dma_types = [t for t in types.values() if t.startswith("DMA")]
     wanted = max(dma_types, key=dma_types.count, default="")
-    faults = {}
-    for bdf in types:
-        if wanted and types[bdf] != wanted:
-            print(f"Changing the IOMMU type of chip {bdf} back to {wanted}...")
-            faults[bdf] = _set_glx_iommu_type(bdf, wanted)
-    if faults:
-        _, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
-        for bdf in faults:
-            if bdf not in present or _glx_iommu_type(bdf) != wanted:
-                faults[bdf] = faults[bdf] or "failed"
-    for bdf, fault in faults.items():
-        if fault:
-            print(
-                CMD_LINE_COLOR.RED,
-                f"Error: chip {bdf} IOMMU type change {fault}. Workloads need one type on all chips.",
-                CMD_LINE_COLOR.ENDC,
+    return wanted, [bdf for bdf in types if wanted and types[bdf] != wanted]
+
+
+def _set_glx_iommu_type(bdf: str, index: int, iommu_type: str) -> None:
+    print(f"Changing the IOMMU type of chip {bdf} back to {iommu_type}...")
+    fault, users_path = "", os.path.join(PROC_TENSTORRENT, str(index), "pids")
+    try:
+        with open(users_path) as f:
+            users = f.read().split()
+        if users:
+            fault = f"not done: process {', '.join(users)} has the chip open"
+    except OSError:
+        fault = f"not done: cannot read {users_path}"
+    if not fault:
+        # The kernel changes the type only while no driver holds the chip
+        try:
+            fault = _write_sysfs_pci("drivers/tenstorrent/unbind", bdf)
+            fault = fault or _write_sysfs_pci(
+                f"devices/{bdf}/iommu_group/type", iommu_type
             )
-    return not any(faults.values())
+        finally:
+            fault = _write_sysfs_pci("drivers/tenstorrent/bind", bdf) or fault
+    if fault:
+        print(
+            CMD_LINE_COLOR.YELLOW,
+            f"Warning: IOMMU type change {fault}. Continuing...",
+            CMD_LINE_COLOR.ENDC,
+        )
 
 
 def _glx_reset_once(known_before: dict, timeout_s: int) -> int:
@@ -770,8 +767,16 @@ def _glx_reset_once(known_before: dict, timeout_s: int) -> int:
     if len(known) < GLX_EXPECTED_CHIPS:
         # Not before the reset: that could bring back a hung chip and crash the host
         print("Chips are off the PCIe bus, rescanning it...")
+        on_the_bus = known
         _rescan_pci()
         known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
+        # Now, because nothing has opened the added chips yet
+        iommu_type, odd = _glx_odd_iommu_types()
+        added = [bdf for bdf in odd if bdf in present and bdf not in on_the_bus]
+        for bdf in added:
+            _set_glx_iommu_type(bdf, present[bdf], iommu_type)
+        if added:
+            known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
     wormhole = wormhole or "0x401e" in known.values()
 
     # Issue POST_RESET ioctl on the devices that came back
@@ -866,7 +871,7 @@ def glx_6u_trays_reset(
     3. Recount every second until all 32 chips are back
        (config answers, driver bound, reset marker cleared), then reset the PCIe link of
        chips that do not answer or came back with a slow link, and rescan the bus if
-       chips are off it
+       chips are off it. Give the chips added back the IOMMU type of the others
     4. Perform POST_RESET ioctl on the chips that are back
     5. Check that every chip's ARC heartbeat moves (a chip whose ARC does not answer gets
        one more USER_RESET, link reset and POST_RESET), and its PCIe speed and width
@@ -874,7 +879,7 @@ def glx_6u_trays_reset(
        then up to GLX_CABLE_LINKS_TIMEOUT_S for the cable ports still training
        (Wormhole: wait 30 s before step 3, skip the slow links and steps 5 and 6)
     7. If anything failed, start again, up to `tries` times
-    8. Give chips that a rescan added back the IOMMU type of the other chips
+    8. Check that all chips have the same IOMMU type
     9. Reinit all chips
     Exits GLX_EXIT_CHIPS_MISSING (4) naming each chip not back, by BDF and tray, when
     the last try still left one missing.
@@ -925,7 +930,14 @@ def glx_6u_trays_reset(
             f"Resetting again (try {attempt + 1} of {tries})...",
             CMD_LINE_COLOR.ENDC,
         )
-    if not _glx_match_iommu_types():
+    iommu_type, odd = _glx_odd_iommu_types()
+    for bdf in odd:
+        print(
+            CMD_LINE_COLOR.RED,
+            f"Error: chip {bdf} does not have the IOMMU type {iommu_type} of the others: workloads can fail. Reboot the host.",
+            CMD_LINE_COLOR.ENDC,
+        )
+    if odd:
         sys.exit(1)
 
     print(
