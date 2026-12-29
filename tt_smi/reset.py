@@ -682,7 +682,8 @@ def _glx_odd_iommu_types() -> tuple:
     return wanted, [bdf for bdf in types if wanted and types[bdf] != wanted]
 
 
-def _set_glx_iommu_type(bdf: str, index: int, iommu_type: str) -> None:
+def _set_glx_iommu_type(bdf: str, index: int, iommu_type: str) -> bool:
+    """False when the kernel blocks a write: the next chip can then block too."""
     print(f"Changing the IOMMU type of chip {bdf} back to {iommu_type}...")
     fault, users_path = "", os.path.join(PROC_TENSTORRENT, str(index), "pids")
     try:
@@ -700,13 +701,15 @@ def _set_glx_iommu_type(bdf: str, index: int, iommu_type: str) -> None:
                 f"devices/{bdf}/iommu_group/type", iommu_type
             )
         finally:
-            fault = _write_sysfs_pci("drivers/tenstorrent/bind", bdf) or fault
+            bind_fault = _write_sysfs_pci("drivers/tenstorrent/bind", bdf)
+            fault = ", ".join(filter(None, [fault, bind_fault]))
     if fault:
         print(
             CMD_LINE_COLOR.YELLOW,
             f"Warning: IOMMU type change {fault}. Continuing...",
             CMD_LINE_COLOR.ENDC,
         )
+    return "not done after" not in fault
 
 
 def _glx_reset_once(known_before: dict, never_lost: set, timeout_s: int) -> int:
@@ -776,7 +779,9 @@ def _glx_reset_once(known_before: dict, never_lost: set, timeout_s: int) -> int:
     iommu_type, odd = _glx_odd_iommu_types()
     added = [bdf for bdf in odd if bdf in present and bdf not in never_lost]
     for bdf in added:
-        _set_glx_iommu_type(bdf, present[bdf], iommu_type)
+        if not _set_glx_iommu_type(bdf, present[bdf], iommu_type):
+            never_lost.update(added)  # leave them alone in the next tries too
+            break
     if added:
         known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
     wormhole = wormhole or "0x401e" in known.values()

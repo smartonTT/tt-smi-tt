@@ -341,6 +341,34 @@ def test_rescanned_chip_gets_the_iommu_type_of_the_others(
     }.get(refused, ["unbind", "type", "bind"])
 
 
+def test_no_more_iommu_type_changes_after_a_blocked_write(galaxy, monkeypatch):
+    lost = GALAXY_BDFS[5:8]
+    for bdf in GALAXY_BDFS:
+        set_iommu_type(galaxy, bdf, "DMA-FQ")
+    for bdf in lost:
+        shutil.rmtree(galaxy / "devices" / bdf)
+
+    def rescan():
+        for bdf in lost:
+            add_chip(galaxy, GALAXY_BDFS.index(bdf), bdf)
+            set_iommu_type(galaxy, bdf, "identity")
+
+    writes, resets = [], []
+
+    def write(path, value):
+        writes.append(path.split("/")[-1])
+        if writes[-1] == "unbind":
+            (galaxy / "devices" / value / "driver").unlink()
+            return ""
+        return "not done after 30 s" if writes[-1] == "type" else "failed"
+
+    monkeypatch.setattr(reset, "_rescan_pci", rescan)
+    monkeypatch.setattr(reset, "_write_sysfs_pci", write)
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: resets.append(1))
+    assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
+    assert (len(resets), writes) == (3, ["unbind", "type", "bind"])
+
+
 def test_late_chip_gets_its_iommu_type_in_the_next_try(galaxy, monkeypatch):
     lost, stayed = GALAXY_BDFS[5], GALAXY_BDFS[6]
     for bdf in GALAXY_BDFS:
@@ -363,6 +391,7 @@ def test_late_chip_gets_its_iommu_type_in_the_next_try(galaxy, monkeypatch):
     def change(bdf, index, iommu_type):
         changed.append(bdf)
         set_iommu_type(galaxy, bdf, iommu_type)
+        return True
 
     monkeypatch.setattr(reset, "_rescan_pci", rescan)
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", ipmi_reset)
