@@ -709,10 +709,11 @@ def _set_glx_iommu_type(bdf: str, index: int, iommu_type: str) -> None:
         )
 
 
-def _glx_reset_once(known_before: dict, timeout_s: int) -> int:
+def _glx_reset_once(known_before: dict, never_lost: set, timeout_s: int) -> int:
     """One Galaxy reset, steps 1-6 of glx_6u_trays_reset. Returns the exit code: 0 when all
     chips are back at full PCIe speed, took POST_RESET, their ARCs answer and their links
-    are up. Names the chips at fault."""
+    are up. Names the chips at fault. Takes the chips that are off the PCIe bus out of
+    never_lost."""
     # Not from UMD: with TT_VISIBLE_DEVICES set it leaves chips out, but all are reset
     nodes = glob.glob(f"{DEV_TENSTORRENT}/[0-9]*")
     device_ids = sorted(int(os.path.basename(node)) for node in nodes)
@@ -767,16 +768,17 @@ def _glx_reset_once(known_before: dict, timeout_s: int) -> int:
     if len(known) < GLX_EXPECTED_CHIPS:
         # Not before the reset: that could bring back a hung chip and crash the host
         print("Chips are off the PCIe bus, rescanning it...")
-        on_the_bus = known
+        never_lost.intersection_update(known)
         _rescan_pci()
         known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
-        # Now, because nothing has opened the added chips yet
-        iommu_type, odd = _glx_odd_iommu_types()
-        added = [bdf for bdf in odd if bdf in present and bdf not in on_the_bus]
-        for bdf in added:
-            _set_glx_iommu_type(bdf, present[bdf], iommu_type)
-        if added:
-            known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
+    # Now, because nothing has opened the added chips yet. In every try: a chip can take
+    # longer to come back than the wait after the rescan
+    iommu_type, odd = _glx_odd_iommu_types()
+    added = [bdf for bdf in odd if bdf in present and bdf not in never_lost]
+    for bdf in added:
+        _set_glx_iommu_type(bdf, present[bdf], iommu_type)
+    if added:
+        known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
     wormhole = wormhole or "0x401e" in known.values()
 
     # Issue POST_RESET ioctl on the devices that came back
@@ -915,10 +917,12 @@ def glx_6u_trays_reset(
     )
 
     known_before, _ = _glx_chips()
+    never_lost = set(known_before)
     for attempt in range(1, tries + 1):
         last = attempt == tries
         code = _glx_reset_once(
             known_before,
+            never_lost,
             GLX_LAST_RECOUNT_TIMEOUT_S if last else GLX_RECOUNT_TIMEOUT_S,
         )
         if code == 0:

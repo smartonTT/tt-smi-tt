@@ -341,6 +341,36 @@ def test_rescanned_chip_gets_the_iommu_type_of_the_others(
     }.get(refused, ["unbind", "type", "bind"])
 
 
+def test_late_chip_gets_its_iommu_type_in_the_next_try(galaxy, monkeypatch):
+    lost, stayed = GALAXY_BDFS[5], GALAXY_BDFS[6]
+    for bdf in GALAXY_BDFS:
+        set_iommu_type(galaxy, bdf, "DMA-FQ")
+    set_iommu_type(galaxy, stayed, "identity")  # not lost: only reported
+    shutil.rmtree(galaxy / "devices" / lost)
+
+    def rescan():
+        add_chip(galaxy, 5, lost)
+        set_iommu_type(galaxy, lost, "identity")
+        set_marker(galaxy, [lost], True)  # not back yet
+
+    resets, changed = [], []
+
+    def ipmi_reset():
+        resets.append(1)
+        if len(resets) == 2:
+            set_marker(galaxy, [lost], False)
+
+    def change(bdf, index, iommu_type):
+        changed.append(bdf)
+        set_iommu_type(galaxy, bdf, iommu_type)
+
+    monkeypatch.setattr(reset, "_rescan_pci", rescan)
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", ipmi_reset)
+    monkeypatch.setattr(reset, "_set_glx_iommu_type", change)
+    assert run_reset() == 1
+    assert (len(resets), changed) == (2, [lost])
+
+
 @pytest.mark.parametrize("odd", [1, 32])
 def test_mixed_iommu_types_are_an_error(galaxy, monkeypatch, capsys, odd):
     """Not when all chips have one type."""
