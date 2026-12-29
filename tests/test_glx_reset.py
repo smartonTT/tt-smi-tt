@@ -90,8 +90,7 @@ def fake_galaxy(tmp_path, monkeypatch):
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda *a: None)
     monkeypatch.setattr(reset, "should_use_secondary_bus_reset", lambda g: False)
     monkeypatch.setattr(reset, "GLX_RECOUNT_TIMEOUT_S", 0)
-    monkeypatch.setattr(reset, "GLX_LAST_RECOUNT_TIMEOUT_S", 0)
-    monkeypatch.setattr(reset, "GLX_RESCAN_TIMEOUT_S", 0)
+    monkeypatch.setattr(reset, "GLX_WORMHOLE_RECOUNT_TIMEOUT_S", 0)
     monkeypatch.setattr(reset, "GLX_LINK_SPEED_TIMEOUT_S", 0)
     monkeypatch.setattr(reset, "GLX_ARC_TIMEOUT_S", 0.05)
     monkeypatch.setattr(reset, "_rescan_pci", lambda: None)
@@ -186,7 +185,7 @@ def test_chip_lost_by_the_first_reset_is_brought_back_by_the_second(
     assert post_reset_ids() == [[i for i in range(32) if i != 9], list(range(32))]
     out = capsys.readouterr().out
     assert "0000:42:00.0 (tray 2)" in out
-    assert "Resetting again (try 2 of 3)" in out
+    assert "Resetting again (try 2 of 2)" in out
 
 
 def test_failed_post_reset_is_reset_again_and_fails_after_the_last_try(
@@ -231,7 +230,9 @@ def test_chip_that_never_returns_is_named_by_bdf_and_tray(
     out = capsys.readouterr().out
     assert "0000:47:00.0 (tray 2)" in out
     assert "Only 31/32 chips back." in out
-    assert post_reset_ids() == [[i for i in range(32) if i != 14]] * 3
+    assert (
+        post_reset_ids() == [[i for i in range(32) if i != 14]] * reset.GLX_RESET_TRIES
+    )
     # no link reset with a tt-kmd older than 2.7.0
     assert reset.IoctlResetFlags.RESET_PCIE_LINK not in [flag for flag, _ in ioctls]
 
@@ -360,13 +361,14 @@ def test_no_more_iommu_type_changes_after_a_blocked_write(galaxy, monkeypatch):
         if writes[-1] == "unbind":
             (galaxy / "devices" / value / "driver").unlink()
             return ""
-        return "not done after 30 s" if writes[-1] == "type" else "failed"
+        return "not done after 10 s" if writes[-1] == "type" else "failed"
 
     monkeypatch.setattr(reset, "_rescan_pci", rescan)
     monkeypatch.setattr(reset, "_write_sysfs_pci", write)
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: resets.append(1))
     assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
-    assert (len(resets), writes) == (3, ["unbind", "type", "bind"])
+    assert len(resets) == reset.GLX_RESET_TRIES
+    assert writes == ["unbind", "type", "bind"]
 
 
 def test_late_chip_gets_its_iommu_type_in_the_next_try(galaxy, monkeypatch):
@@ -436,7 +438,7 @@ def test_chip_that_dies_in_the_link_wait_is_not_read_again(
         FakeDevice, "create", lambda index: opened.append(index) or create(index)
     )
     monkeypatch.setattr(reset, "_glx_silent_arcs", lambda present: ([], set()))
-    FakeDevice.ports[3] = 8, 0  # a cable port in training: keeps the wait going
+    FakeDevice.ports[3] = 4, 0  # a port in training: keeps the wait going
 
     def die(_):
         FakeDevice.ports[9] = 8, answer
@@ -636,8 +638,8 @@ def fake_link_resets(monkeypatch, on_link_reset):
     return calls
 
 
-@pytest.mark.parametrize("comes_back_with", (1, 3, None))
-def test_link_down_after_the_tray_reset_is_reset_up_to_3_times(
+@pytest.mark.parametrize("comes_back_with", (1, 2, None))
+def test_link_down_after_the_tray_reset_is_reset_once_per_try(
     galaxy, monkeypatch, comes_back_with
 ):
     config = galaxy / "devices" / GALAXY_BDFS[17] / "config"
@@ -657,11 +659,10 @@ def test_link_down_after_the_tray_reset_is_reset_up_to_3_times(
     calls = fake_link_resets(monkeypatch, link_reset)
     if comes_back_with:
         assert run_reset() == 0
-        assert calls.count([17]) == comes_back_with
-        assert len(tray_resets) == 1
+        assert calls.count([17]) == len(tray_resets) == comes_back_with
     else:
         assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
-        assert calls.count([17]) == 3 * len(tray_resets) == 9
+        assert calls.count([17]) == len(tray_resets) == reset.GLX_RESET_TRIES
 
 
 def link_function(galaxy, bdf):
@@ -681,9 +682,9 @@ def link_function(galaxy, bdf):
 
 
 @pytest.mark.parametrize("slow", (("2.5", 8), ("8.0", 8), ("32.0", 4)))
-@pytest.mark.parametrize("normal_after", (1, 3, 4, None))
-def test_slow_link_is_treated_like_a_link_that_is_down(
-    galaxy, monkeypatch, capsys, slow, normal_after
+@pytest.mark.parametrize("repaired", (True, False))
+def test_slow_link_gets_one_link_reset_and_then_only_a_warning(
+    galaxy, monkeypatch, capsys, slow, repaired
 ):
     link = link_function(galaxy, "0000:46:00.0")
     chip = GALAXY_BDFS.index("0000:46:00.0")
@@ -694,19 +695,16 @@ def test_slow_link_is_treated_like_a_link_that_is_down(
         link(*slow)
 
     def link_reset(ids):
-        if ids == [chip] and calls.count([chip]) == normal_after:
+        if ids == [chip] and repaired:
             link("16.0", 8)  # some boxes run their links at this speed on purpose
         return []
 
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", tray_reset)
     calls = fake_link_resets(monkeypatch, link_reset)
-    assert run_reset() == (0 if normal_after else 1)
-    assert calls.count([chip]) == (normal_after or 9)
-    assert len(tray_resets) == {1: 1, 3: 1, 4: 2, None: 3}[normal_after]
-    named = (
-        f"chip 0000:46:00.0 (tray 2) has a slow PCIe link ({slow[0]} GT/s x{slow[1]})"
-    )
-    assert (named in capsys.readouterr().out) == (len(tray_resets) > 1)
+    assert run_reset() == 0
+    assert calls.count([chip]) == len(tray_resets) == 1
+    named = f"chip 0000:46:00.0 has a slow PCIe link ({slow[0]} GT/s x{slow[1]})"
+    assert (named in capsys.readouterr().out) != repaired
 
 
 def test_link_still_speeding_up_is_not_slow(galaxy, monkeypatch):
@@ -735,8 +733,15 @@ def test_wormhole_keeps_the_30_s_wait_and_skips_the_arc_check(galaxy, monkeypatc
     beat_function(galaxy, GALAXY_BDFS)
     slept = []
     monkeypatch.setattr(reset.time, "sleep", slept.append)
+    monkeypatch.setattr(reset, "GLX_WORMHOLE_RECOUNT_TIMEOUT_S", 120)
+    waits = []
+    wait = reset._wait_for_glx_chips
+    monkeypatch.setattr(
+        reset, "_wait_for_glx_chips", lambda t: waits.append(t) or wait(t)
+    )
     assert run_reset() == 0
     assert slept == [30]
+    assert waits == [120]
 
 
 def test_wormhole_with_every_chip_off_the_bus_before_the_reset(galaxy, monkeypatch):
@@ -775,13 +780,12 @@ def test_chips_back_at_other_addresses_are_not_missing(galaxy, monkeypatch):
     [
         # Port 5 goes to a chip in the box: must be up, else reset again
         (5, [0, 0, 1], 0, 1),
-        (5, [0, 2], 1, 3),
-        (5, [0, 3], 1, 3),
-        # Port 8 goes to a cable: waited for while it trains, but down is no fault
-        (8, [0, 0, 1], 0, 1),
-        (8, [0, 2], 0, 1),
-        (8, [0, 3], 0, 1),
-        (8, [99, 1], 0, 1),
+        (5, [0, 2], 1, 2),
+        (5, [0, 3], 1, 2),
+        # Port 8 goes to a cable: not waited for, and down is no fault
+        (8, [1], 0, 1),
+        (8, [2], 0, 1),
+        (8, [3], 0, 1),
         (8, [0], 0, 1),
     ],
 )
@@ -807,12 +811,11 @@ def test_waits_for_the_ethernet_links(
     assert run_reset() == code
     assert len(resets) == resets_done
     out = capsys.readouterr().out
-    if states == [0]:  # a port without a partner is not waited for for long
-        assert reset.GLX_CABLE_LINKS_TIMEOUT_S <= clock[0] < reset.GLX_LINKS_TIMEOUT_S
     fault = "chip 0000:42:00.0 (tray 2) has Ethernet port(s) ["
     assert (fault in out) == (code == 1)
     if port == 8:
-        assert ("Cable ports down" in out) == (states[-1] in (0, 2))
+        assert clock[0] == 0
+        assert ("Cable ports not up yet" in out) == (states[-1] in (0, 2))
 
 
 def test_arc_that_starts_after_post_reset_is_set_up_again_without_a_tray_reset(
@@ -869,4 +872,4 @@ def test_cable_port_whose_firmware_stands_still_is_only_named(
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: resets.append(1))
     assert run_reset() == 0
     assert len(resets) == 1
-    assert "'0000:08:00.0': [8]" in capsys.readouterr().out
+    assert "Cable ports not up yet, or without a partner: 1" in capsys.readouterr().out

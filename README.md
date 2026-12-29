@@ -125,7 +125,7 @@ options:
   -glx_reset, --galaxy_6u_trays_reset
                         Reset all the ASICs on the galaxy host; prefers no PCIe retimer reset (BMC v0.05.22+), falls back to legacy retimer reset
   --glx_reset_tries {1,2,3}
-                        How often -glx_reset resets at most until every check passes (default: 3)
+                        How often -glx_reset resets at most until every check passes (default: 2)
   -glx_reset_auto, --galaxy_6u_trays_reset_auto
                         Reset all ASICs on the galaxy host, but do auto retries up to 3 times if reset fails
   -glx_list_tray_to_device, --galaxy_6u_list_tray_to_device
@@ -375,16 +375,19 @@ tt-smi -glx_reset
 Executing command: sudo ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF
 Recount after reset: 32/32 chips present
 Waiting for the Ethernet links...
-Ethernet ports up: 302
+Ethernet ports up: 212
+Cable ports not up yet, or without a partner: 108
  Re-initializing boards after reset....
  Detected Chips: 32
  Re-initialized 32 boards after reset. Exiting...
 ```
 This prefers `ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF` (no PCIe retimer reset). If that command fails — including older BMCs that reject it with `rsp=0xc9` (Parameter out of range) — tt-smi prints an error and falls back to the legacy `0x0` retimer reset so the trays still reset. BMC firmware v0.05.22 or later is required for the no-retimer path.
 
-After the reset, tt-smi counts the chips until all 32 are back and sends them POST_RESET. Then it waits up to 60 s until every Ethernet link inside the box is up, and up to 10 s more for the cable ports. A port whose Ethernet firmware stands still counts as down, even if its status says up. If a chip is still missing after 15 s, its PCIe link is below 16 GT/s or has lanes missing, it fails POST_RESET, its ARC does not answer or a link inside the box stays down, it resets the Galaxy again, up to 3 tries in total (`--glx_reset_tries` lowers that). If a chip is off the PCIe bus after the reset, it rescans the bus. A chip whose PCIe link came back down or slow first gets up to 3 link resets, and a chip whose ARC does not answer is first set up once more by the driver. Before the reset it neither rescans the bus nor reads the chips' registers or memory, because reading a hung chip can crash the host. It exits 0 only with 32/32 chips, every PCIe link at speed, every ARC answering and every link inside the box up. If any of these is still wrong after the last try, it names the chip (and the port) and exits with code 1. A cable (QSFP) port that is down is printed but does not count as a fault: it may have no partner. If a chip is still missing after the last try, it exits with code 4 and names the chip by PCI BDF and tray. On a Wormhole Galaxy it still waits 30 s before counting and does not check the link speed, the ARCs or the Ethernet ports.
+After the reset, tt-smi counts the chips until all 32 are back, sends them POST_RESET and waits until every Ethernet link inside the box is up. This takes about 7 s. It resets the Galaxy a second time (`--glx_reset_tries` changes that) if a chip is still missing after 5 s, fails POST_RESET, its ARC does not answer or a link inside the box is not up after 15 s. A port whose Ethernet firmware stands still counts as down, even if its status says up. If a chip is off the PCIe bus after the reset, it rescans the bus. A chip whose PCIe link came back down or slow first gets a link reset, and a chip whose ARC does not answer is first set up once more by the driver. Before the reset it neither rescans the bus nor reads the chips' registers or memory, because reading a hung chip can crash the host.
 
-With all 3 tries a reset can take more than 7 minutes, so a script should allow 10. Do not kill it earlier: until POST_RESET the chips cannot be used.
+It exits 0 only with 32/32 chips, POST_RESET done on all, every ARC answering and every link inside the box up. If any of these is still wrong after the last try, it names the chip (and the port) and exits with code 1, or with code 4 if a chip is still missing. A PCIe link that stays below 16 GT/s or has lanes missing is only a warning. It does not wait for cable (QSFP) ports: they come up some seconds later, and a port without a partner never does. On a Wormhole Galaxy it still waits 30 s before counting and does not check the link speed, the ARCs or the Ethernet ports.
+
+If a chip does not come back at all, the command takes about 40 s with both tries. Do not kill it earlier: until POST_RESET the chips cannot be used.
 
 To identify the correct tray number for resetting specific devices, users can run `tt-smi -glx_list_tray_to_device / --galaxy_6u_list_tray_to_device`. This command displays a mapping table that shows the relationship between tray numbers, tray bus IDs, and the corresponding PCI device IDs, making it easier to target the appropriate devices for reset operations. Note that this command should not be run in a virtual machine (VM) environment as it requires direct hardware access to the Galaxy system.
 

@@ -52,25 +52,18 @@ GLX_IPMI_OP_MODE_WITH_RETIMER = "0x0"
 GLX_IPMI_OP_MODE_NO_RETIMER = "0x3"
 GLX_EXPECTED_CHIPS = 32
 GLX_EXIT_CHIPS_MISSING = 4
-GLX_RESET_TRIES = 3
-GLX_LINK_RESET_TRIES = 3
-# Chips are back within seconds of the reset. A chip still missing after 15 s gets
-# another reset; the last try waits longer before the reset is called failed.
-GLX_RECOUNT_TIMEOUT_S = 15
-GLX_LAST_RECOUNT_TIMEOUT_S = 120
+GLX_RESET_TRIES = 2
+GLX_RECOUNT_TIMEOUT_S = 5  # chips are back 1-3 s after the reset
 GLX_WORMHOLE_WAIT_S = 30  # Wormhole firmware boots slower: up to 90 s on a Galaxy
-GLX_RESCAN_TIMEOUT_S = 5
-GLX_SYSFS_WRITE_TIMEOUT_S = 30  # the kernel can block such a write
+GLX_WORMHOLE_RECOUNT_TIMEOUT_S = 120
+GLX_SYSFS_WRITE_TIMEOUT_S = 10  # the kernel can block such a write
 GLX_LINK_SPEED_TIMEOUT_S = 2  # a link starts at 2.5 GT/s and then speeds up
 # GT/s: some Blackhole Galaxies run their PCIe links at this on purpose, none slower
 GLX_MIN_LINK_SPEED = 16
 ALL_ONES = 0xFFFFFFFF  # what a read of a dead chip returns
 TELEMETRY_HEARTBEAT = 32  # UMD's tag TIMER_HEARTBEAT
 GLX_ARC_TIMEOUT_S = 3  # a running ARC moves its heartbeat about 10 times a second
-# Links are up about 5 s after the chips; a port without a partner trains for 40-60 s,
-# so cable ports get only 10 s more once the links inside the box are up.
-GLX_LINKS_TIMEOUT_S = 60
-GLX_CABLE_LINKS_TIMEOUT_S = 10
+GLX_LINKS_TIMEOUT_S = 15  # links inside the box are up about 3 s after the chips
 # The Ethernet cores a Blackhole Galaxy uses (translated NOC coordinates; 2 more per chip
 # are not connected) and tt-umd's eth_status_t.port_status
 ETH_CORES = [(x, 25) for x in range(20, 30)]
@@ -593,16 +586,14 @@ def _glx_eth_ports(present: dict, beats: dict) -> tuple:
 
 
 def _wait_for_glx_links(present: dict) -> dict:
-    """Wait until every port to a chip in this box is up, and up to
-    GLX_CABLE_LINKS_TIMEOUT_S more until no cable port is training.
+    """Wait until every port to a chip in this box is up. Cable ports are not waited for:
+    they come up some seconds later, and one without a partner never does.
     Returns {BDF: fault} of the chips with in-box ports still down, or at once of the
-    first chip that stops answering: reading a hung chip can crash the host. For the same
-    reason it is not known which cable ports were up before the reset; one that is down
-    is no failure: it may have no partner.
+    first chip that stops answering: reading a hung chip can crash the host.
     """
     print("Waiting for the Ethernet links...")
     deadline = time.monotonic() + GLX_LINKS_TIMEOUT_S
-    in_box_up, beats = False, {}
+    beats = {}
     while True:
         first = not beats
         now, lost = _glx_eth_ports(present, beats)
@@ -610,26 +601,21 @@ def _wait_for_glx_links(present: dict) -> dict:
             return {lost: "stopped answering"}
         if first:  # a second look shows which heartbeats move
             continue
-        in_box, cables, training = {}, {}, False
+        in_box, cables = {}, 0
         for bdf in sorted(present):
             cable_ports = GLX_CABLE_PORTS.get(
                 int(bdf.split(":")[1], 16) & 0xF, GLX_ANY_CABLE_PORT
             )
             for port in range(len(ETH_CORES)):
                 status = now.get((bdf, port), ETH_TRAINING)
-                if port not in cable_ports:
-                    if status != ETH_UP:
-                        in_box.setdefault(bdf, []).append(port)
-                elif status in (ETH_TRAINING, ETH_FAILED):
-                    cables.setdefault(bdf, []).append(port)
-                    training = training or status == ETH_TRAINING
-        if not (in_box or in_box_up):
-            in_box_up = True
-            deadline = min(deadline, time.monotonic() + GLX_CABLE_LINKS_TIMEOUT_S)
-        if not (in_box or training) or time.monotonic() >= deadline:
+                if port in cable_ports:
+                    cables += status in (ETH_TRAINING, ETH_FAILED)
+                elif status != ETH_UP:
+                    in_box.setdefault(bdf, []).append(port)
+        if not in_box or time.monotonic() >= deadline:
             print(f"Ethernet ports up: {list(now.values()).count(ETH_UP)}")
             if cables:
-                print(f"Cable ports down (no partner, or a cable to check): {cables}")
+                print(f"Cable ports not up yet, or without a partner: {cables}")
             return {
                 b: f"has Ethernet port(s) {p} down (or their firmware stands still)"
                 for b, p in in_box.items()
@@ -712,9 +698,9 @@ def _set_glx_iommu_type(bdf: str, index: int, iommu_type: str) -> bool:
     return "not done after" not in fault
 
 
-def _glx_reset_once(known_before: dict, never_lost: set, timeout_s: int) -> int:
+def _glx_reset_once(known_before: dict, never_lost: set) -> int:
     """One Galaxy reset, steps 1-6 of glx_6u_trays_reset. Returns the exit code: 0 when all
-    chips are back at full PCIe speed, took POST_RESET, their ARCs answer and their links
+    chips are back, took POST_RESET, their ARCs answer and their links
     are up. Names the chips at fault. Takes the chips that are off the PCIe bus out of
     never_lost."""
     # Not from UMD: with TT_VISIBLE_DEVICES set it leaves chips out, but all are reset
@@ -728,8 +714,10 @@ def _glx_reset_once(known_before: dict, never_lost: set, timeout_s: int) -> int:
             f"Issuing RESET_PCIE_LINK on {len(device_ids)} devices before IPMI reset...",
             CMD_LINE_COLOR.ENDC,
         )
+        # Not for a link that is down: the driver would wait 10 s for it
+        down = _glx_links_down()
         for interface_id in parallel_reset_device_ioctl(
-            device_ids, IoctlResetFlags.RESET_PCIE_LINK
+            [i for i in device_ids if i not in down], IoctlResetFlags.RESET_PCIE_LINK
         ):
             print(
                 CMD_LINE_COLOR.YELLOW,
@@ -757,23 +745,22 @@ def _glx_reset_once(known_before: dict, never_lost: set, timeout_s: int) -> int:
     wormhole = "0x401e" in {**known_before, **_glx_chips()[0]}.values()
     if wormhole:
         time.sleep(GLX_WORMHOLE_WAIT_S)
-        timeout_s = GLX_LAST_RECOUNT_TIMEOUT_S
-    known, present = _wait_for_glx_chips(timeout_s)
-    for _ in range(GLX_LINK_RESET_TRIES if link_reset else 0):
-        # A weak link can miss one link reset and come back with a later one
-        slow = {} if wormhole else _glx_slow_links(present)
-        bad_links = _glx_links_down() + [present[bdf] for bdf in slow]
-        if not bad_links:
-            break
+    known, present = _wait_for_glx_chips(
+        GLX_WORMHOLE_RECOUNT_TIMEOUT_S if wormhole else GLX_RECOUNT_TIMEOUT_S
+    )
+    slow = _glx_slow_links(present) if link_reset and not wormhole else {}
+    bad_links = _glx_links_down() + [present[bdf] for bdf in slow]
+    if link_reset and bad_links:
         print(f"Resetting the PCIe link of {len(bad_links)} chip(s), down or slow...")
-        parallel_reset_device_ioctl(bad_links, IoctlResetFlags.RESET_PCIE_LINK)
-        known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
+        failed = parallel_reset_device_ioctl(bad_links, IoctlResetFlags.RESET_PCIE_LINK)
+        # The driver has already waited 10 s for a link that failed
+        known, present = _wait_for_glx_chips(0 if failed else GLX_RECOUNT_TIMEOUT_S)
     if len(known) < GLX_EXPECTED_CHIPS:
         # Not before the reset: that could bring back a hung chip and crash the host
         print("Chips are off the PCIe bus, rescanning it...")
         never_lost.intersection_update(known)
         _rescan_pci()
-        known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
+        known, present = _wait_for_glx_chips(GLX_RECOUNT_TIMEOUT_S)
     # Now, because nothing has opened the added chips yet. In every try: a chip can take
     # longer to come back than the wait after the rescan
     iommu_type, odd = _glx_odd_iommu_types()
@@ -783,7 +770,7 @@ def _glx_reset_once(known_before: dict, never_lost: set, timeout_s: int) -> int:
             never_lost.update(added)  # leave them alone in the next tries too
             break
     if added:
-        known, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
+        known, present = _wait_for_glx_chips(GLX_RECOUNT_TIMEOUT_S)
     wormhole = wormhole or "0x401e" in known.values()
 
     # Issue POST_RESET ioctl on the devices that came back
@@ -818,7 +805,12 @@ def _glx_reset_once(known_before: dict, never_lost: set, timeout_s: int) -> int:
             )
             silent = [*dead, *silent_arcs(again)[0]]
         faults.update(dict.fromkeys(silent, "ARC does not answer"))
-        faults.update(_glx_slow_links(present))
+        for bdf, fault in _glx_slow_links(present).items():
+            print(
+                CMD_LINE_COLOR.YELLOW,
+                f"Warning: chip {bdf} {fault} after reset. Data moves to and from it slower.",
+                CMD_LINE_COLOR.ENDC,
+            )
     for interface_id in post_reset_failed:
         print(
             CMD_LINE_COLOR.RED,
@@ -877,13 +869,12 @@ def glx_6u_trays_reset(
     2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
     3. Recount every second until all 32 chips are back
        (config answers, driver bound, reset marker cleared), then reset the PCIe link of
-       chips that do not answer or came back with a slow link, and rescan the bus if
-       chips are off it. Give the chips added back the IOMMU type of the others
+       chips that do not answer or came back with a slow link once, and rescan the bus
+       if chips are off it. Give the chips added back the IOMMU type of the others
     4. Perform POST_RESET ioctl on the chips that are back
     5. Check that every chip's ARC heartbeat moves (a chip whose ARC does not answer gets
-       one more USER_RESET, link reset and POST_RESET), and its PCIe speed and width
-    6. Wait up to GLX_LINKS_TIMEOUT_S until every Ethernet link inside the box is up,
-       then up to GLX_CABLE_LINKS_TIMEOUT_S for the cable ports still training
+       one more USER_RESET, link reset and POST_RESET). Warn of a PCIe link still slow
+    6. Wait up to GLX_LINKS_TIMEOUT_S until every Ethernet link inside the box is up
        (Wormhole: wait 30 s before step 3, skip the slow links and steps 5 and 6)
     7. If anything failed, start again, up to `tries` times
     8. Check that all chips have the same IOMMU type
@@ -924,15 +915,10 @@ def glx_6u_trays_reset(
     known_before, _ = _glx_chips()
     never_lost = set(known_before)
     for attempt in range(1, tries + 1):
-        last = attempt == tries
-        code = _glx_reset_once(
-            known_before,
-            never_lost,
-            GLX_LAST_RECOUNT_TIMEOUT_S if last else GLX_RECOUNT_TIMEOUT_S,
-        )
+        code = _glx_reset_once(known_before, never_lost)
         if code == 0:
             break
-        if last:
+        if attempt == tries:
             sys.exit(code)
         print(
             CMD_LINE_COLOR.YELLOW,
