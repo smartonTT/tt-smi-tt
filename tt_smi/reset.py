@@ -60,7 +60,7 @@ GLX_RECOUNT_TIMEOUT_S = 15
 GLX_LAST_RECOUNT_TIMEOUT_S = 120
 GLX_WORMHOLE_WAIT_S = 30  # Wormhole firmware boots slower: up to 90 s on a Galaxy
 GLX_RESCAN_TIMEOUT_S = 5
-GLX_RESCAN_WRITE_TIMEOUT_S = 30  # the rescan itself can block in the kernel
+GLX_SYSFS_WRITE_TIMEOUT_S = 30  # the kernel can block such a write
 GLX_LINK_SPEED_TIMEOUT_S = 2  # a link starts at 2.5 GT/s and then speeds up
 # GT/s: some Blackhole Galaxies run their PCIe links at this on purpose, none slower
 GLX_MIN_LINK_SPEED = 16
@@ -446,7 +446,8 @@ def _glx_chips() -> tuple:
             if os.path.basename(driver) == "tenstorrent" and nodes:
                 index = int(os.path.basename(nodes[0]).split("!")[1])
                 # udev creates the device file a moment after the sysfs entry
-                if os.path.exists(os.path.join(DEV_TENSTORRENT, str(index))):
+                node = os.path.join(DEV_TENSTORRENT, str(index))
+                if os.access(node, os.R_OK | os.W_OK):
                     present[bdf] = index
         except (OSError, ValueError):
             continue
@@ -635,28 +636,80 @@ def _wait_for_glx_links(present: dict) -> dict:
         time.sleep(0.5)
 
 
-def _rescan_pci() -> None:
-    """Let the kernel look for chips that are off the bus: a reset alone does not add them back."""
+def _write_sysfs_pci(path: str, value: str) -> str:
+    """Write a file under /sys/bus/pci as root. Returns the fault, "" if there is none."""
     # Not subprocess.run: after its timeout it waits for the process, and one stuck in
     # the kernel cannot be killed
-    rescan = subprocess.Popen(
-        ["sudo", "-n", "tee", f"{SYSFS_PCI}/rescan"],
+    tee = subprocess.Popen(
+        ["sudo", "-n", "tee", f"{SYSFS_PCI}/{path}"],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
     )
     try:
-        rescan.communicate("1", timeout=GLX_RESCAN_WRITE_TIMEOUT_S)
-        fault = "failed (is sudo tee allowed?)" if rescan.returncode else ""
+        tee.communicate(value, timeout=GLX_SYSFS_WRITE_TIMEOUT_S)
+        return "failed (is sudo tee allowed?)" if tee.returncode else ""
     except subprocess.TimeoutExpired:
-        fault = f"not done after {GLX_RESCAN_WRITE_TIMEOUT_S} s"
+        return f"not done after {GLX_SYSFS_WRITE_TIMEOUT_S} s"
+
+
+def _rescan_pci() -> None:
+    """Let the kernel look for chips that are off the bus: a reset alone does not add them back."""
+    fault = _write_sysfs_pci("rescan", "1")
     if fault:
         print(
             CMD_LINE_COLOR.YELLOW,
             f"Warning: PCI rescan {fault}. Continuing...",
             CMD_LINE_COLOR.ENDC,
         )
+
+
+def _glx_iommu_type(bdf: str) -> str:
+    """The IOMMU type of the chip, empty without an IOMMU."""
+    try:
+        with open(f"{SYSFS_PCI}/devices/{bdf}/iommu_group/type") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _set_glx_iommu_type(bdf: str, iommu_type: str) -> str:
+    """Returns the fault, "" if there is none."""
+    # The kernel changes the type only while no driver holds the chip
+    try:
+        fault = _write_sysfs_pci("drivers/tenstorrent/unbind", bdf)
+        fault = fault or _write_sysfs_pci(f"devices/{bdf}/iommu_group/type", iommu_type)
+    finally:
+        bind_fault = _write_sysfs_pci("drivers/tenstorrent/bind", bdf)
+    return fault or bind_fault
+
+
+def _glx_match_iommu_types() -> bool:
+    """A chip that a rescan added back has the kernel's default IOMMU type. If the host had
+    set a DMA type at boot, workloads cannot run on the mix: set it on that chip again.
+    Returns False if that failed."""
+    types = {bdf: _glx_iommu_type(bdf) for bdf in sorted(_glx_chips()[1])}
+    dma_types = [t for t in types.values() if t.startswith("DMA")]
+    wanted = max(dma_types, key=dma_types.count, default="")
+    faults = {}
+    for bdf in types:
+        if wanted and types[bdf] != wanted:
+            print(f"Changing the IOMMU type of chip {bdf} back to {wanted}...")
+            faults[bdf] = _set_glx_iommu_type(bdf, wanted)
+    if faults:
+        _, present = _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
+        for bdf in faults:
+            if bdf not in present or _glx_iommu_type(bdf) != wanted:
+                faults[bdf] = faults[bdf] or "failed"
+    for bdf, fault in faults.items():
+        if fault:
+            print(
+                CMD_LINE_COLOR.RED,
+                f"Error: chip {bdf} IOMMU type change {fault}. Workloads need one type on all chips.",
+                CMD_LINE_COLOR.ENDC,
+            )
+    return not any(faults.values())
 
 
 def _glx_reset_once(known_before: dict, timeout_s: int) -> int:
@@ -821,7 +874,8 @@ def glx_6u_trays_reset(
        then up to GLX_CABLE_LINKS_TIMEOUT_S for the cable ports still training
        (Wormhole: wait 30 s before step 3, skip the slow links and steps 5 and 6)
     7. If anything failed, start again, up to `tries` times
-    8. Reinit all chips
+    8. Give chips that a rescan added back the IOMMU type of the other chips
+    9. Reinit all chips
     Exits GLX_EXIT_CHIPS_MISSING (4) naming each chip not back, by BDF and tray, when
     the last try still left one missing.
 
@@ -871,6 +925,8 @@ def glx_6u_trays_reset(
             f"Resetting again (try {attempt + 1} of {tries})...",
             CMD_LINE_COLOR.ENDC,
         )
+    if not _glx_match_iommu_types():
+        sys.exit(1)
 
     print(
         CMD_LINE_COLOR.PURPLE,

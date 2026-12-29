@@ -280,6 +280,70 @@ def test_chip_off_the_bus_is_found_by_a_rescan_after_the_reset(
     assert post_reset_ids() == [list(range(32))]
 
 
+def set_iommu_type(galaxy, bdf, iommu_type):
+    group = galaxy / "devices" / bdf / "iommu_group"
+    group.mkdir(exist_ok=True)
+    (group / "type").write_text(iommu_type + "\n")
+
+
+@pytest.mark.parametrize("refused", ["", "unbind", "type", "bind"])
+def test_rescanned_chip_gets_the_iommu_type_of_the_others(
+    galaxy, monkeypatch, capsys, refused
+):
+    lost = "0000:86:00.0"
+    for bdf in GALAXY_BDFS:
+        set_iommu_type(galaxy, bdf, "DMA-FQ")
+    shutil.rmtree(galaxy / "devices" / lost)
+
+    def rescan():
+        add_chip(galaxy, GALAXY_BDFS.index(lost), lost)
+        set_iommu_type(galaxy, lost, "identity")
+
+    resets, writes = [], []
+    driver = galaxy / "devices" / lost / "driver"
+
+    def write(path, value):
+        step = path.split("/")[-1]
+        writes.append((step, value))
+        if step == refused:
+            return "failed"
+        if step == "unbind":
+            driver.unlink()
+        elif step == "bind" and not driver.is_symlink():
+            driver.symlink_to(galaxy / "drivers" / "tenstorrent")
+        elif step == "type":
+            assert not driver.is_symlink()
+            (galaxy / path).write_text(value)
+        return ""
+
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: resets.append(1))
+    monkeypatch.setattr(reset, "_rescan_pci", rescan)
+    monkeypatch.setattr(reset, "_write_sysfs_pci", write)
+    assert run_reset() == (1 if refused else 0)
+    steps = [("unbind", lost), ("type", "DMA-FQ"), ("bind", lost)]
+    assert writes == [s for s in steps if refused != "unbind" or s[0] != "type"]
+    assert len(resets) == 1  # another reset does not change the type
+    error = f"Error: chip {lost} IOMMU type change failed"
+    assert (error in capsys.readouterr().out) == bool(refused)
+
+
+@pytest.mark.parametrize("odd, wanted", [(20, "DMA-FQ"), (32, None)])
+def test_iommu_type_of_the_host_wins(galaxy, monkeypatch, odd, wanted):
+    """Also when most chips were added back; no change when all chips have one type."""
+    for i, bdf in enumerate(GALAXY_BDFS):
+        set_iommu_type(galaxy, bdf, "identity" if i < odd else "DMA-FQ")
+    changed = {}
+
+    def change(bdf, iommu_type):
+        changed[bdf] = iommu_type
+        set_iommu_type(galaxy, bdf, iommu_type)
+        return ""
+
+    monkeypatch.setattr(reset, "_set_glx_iommu_type", change)
+    assert run_reset() == 0
+    assert changed == ({b: wanted for b in GALAXY_BDFS[:odd]} if wanted else {})
+
+
 def test_no_chip_is_opened_before_the_reset(galaxy, monkeypatch):
     steps = []  # reading a hung chip can crash the host
     create = FakeDevice.create
@@ -367,7 +431,7 @@ def test_blocked_rescan_does_not_block_the_reset(monkeypatch, tmp_path, capsys):
     sudo.write_text("#!/bin/sh\nexec sleep 5\n")
     sudo.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
-    monkeypatch.setattr(reset, "GLX_RESCAN_WRITE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(reset, "GLX_SYSFS_WRITE_TIMEOUT_S", 0.2)
     start = time.monotonic()
     reset._rescan_pci()
     assert time.monotonic() - start < 3
