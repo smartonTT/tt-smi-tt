@@ -158,18 +158,18 @@ def test_lost_chip_is_named_and_the_others_can_be_used(galaxy, capsys):
     """Issue #302."""
     galaxy.remove(LAST)
     assert galaxy.run() == 1
-    assert galaxy.sent(Flag.POST_RESET) == [ALL[:31]] * 2
-    assert galaxy.writes == [RESCAN] * 2
+    assert galaxy.sent(Flag.POST_RESET) == [ALL[:31]] * 3
+    assert galaxy.writes == [RESCAN] * 3
     out = capsys.readouterr().out
     assert f"Rescanning the PCIe bus for 1 chip(s): {LAST}\n" in out
     assert f"chip {LAST} (tray 4) did not come back" in out
-    assert galaxy.now < 25
+    assert galaxy.now < 40
 
 
-def test_chip_that_only_the_second_reset_brings_back(galaxy):
-    galaxy.on_tray_reset = lambda n: galaxy.config(LAST, OK if n == 2 else MARKER)
+def test_chip_that_only_the_third_reset_brings_back(galaxy):
+    galaxy.on_tray_reset = lambda n: galaxy.config(LAST, OK if n == 3 else MARKER)
     assert galaxy.run() == 0
-    assert galaxy.sent(Flag.POST_RESET) == [ALL[:31], ALL]
+    assert galaxy.sent(Flag.POST_RESET) == [ALL[:31], ALL[:31], ALL]
 
 
 @pytest.mark.parametrize("held", [False, True])
@@ -236,7 +236,7 @@ def test_chip_that_post_reset_did_not_set_up_is_not_read(galaxy, capsys):
 def test_failed_post_reset_is_an_error(galaxy):
     galaxy.on_ioctl = lambda flag, ids: [5] if flag == Flag.POST_RESET else []
     assert galaxy.run() == 1
-    assert galaxy.tray_resets == 2
+    assert galaxy.tray_resets == 3
 
 
 @pytest.mark.parametrize("repaired", [True, False])
@@ -254,7 +254,7 @@ def test_silent_arc_is_set_up_again(galaxy, capsys, repaired):
         (Flag.RESET_PCIE_LINK, [31]),
         (Flag.POST_RESET, [31]),
     ]
-    assert galaxy.tray_resets == (1 if repaired else 2)
+    assert galaxy.tray_resets == (1 if repaired else 3)
     out = capsys.readouterr().out
     assert f"Resetting 1 chip(s) with a silent ARC: {LAST}\n" in out
     assert ("ARC that does not answer" in out) != repaired
@@ -276,7 +276,7 @@ def test_ethernet_links_inside_the_box_must_be_up(galaxy, capsys, port, status, 
     assert galaxy.run() == code
     fault = f"chip {BDFS[0]} (tray 1) has Ethernet port(s) [{port}] down"
     assert (fault in capsys.readouterr().out) == bool(code)
-    assert galaxy.tray_resets == 1 + code
+    assert galaxy.tray_resets == (3 if code else 1)
 
 
 def test_chip_that_dies_in_the_link_wait_is_not_read_again(galaxy):

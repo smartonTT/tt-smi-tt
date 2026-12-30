@@ -709,7 +709,7 @@ def glx_6u_trays_reset(
     reset_time: str = "0xF",
     print_status: bool = True,
     use_umd: bool = False,
-    tries: int = 2,
+    tries: int = 3,
 ):
     """
     Reset the ASICs on the galaxy systems with the following steps:
