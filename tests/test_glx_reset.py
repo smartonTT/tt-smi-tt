@@ -32,6 +32,7 @@ class Galaxy:
         self.writes = []  # sysfs writes
         self.on_tray_reset = self.on_write = self.on_ioctl = lambda *a: None
         self.silent = set()  # chips whose ARC stands still
+        self.untrained = set()  # chips whose memory training failed; the ARC runs
         self.eth = (
             {}
         )  # (index, port): its status; port "stuck": its firmware stands still
@@ -116,6 +117,8 @@ class Galaxy:
         def init_tt_device(timeout):
             if index in self.silent:
                 raise RuntimeError("ARC not started")
+            if index in self.untrained:
+                raise RuntimeError("GDDR training failure\nLocation: x.cpp")
 
         chip.noc_read32 = noc_read32
         chip.init_tt_device = init_tt_device
@@ -258,6 +261,17 @@ def test_silent_arc_is_set_up_again(galaxy, capsys, repaired):
     out = capsys.readouterr().out
     assert f"Resetting 1 chip(s) with a silent ARC: {LAST}\n" in out
     assert ("ARC that does not answer" in out) != repaired
+
+
+@pytest.mark.parametrize("repaired", [True, False])
+def test_failed_memory_training_is_reset_again(galaxy, capsys, repaired):
+    galaxy.on_tray_reset = lambda n: setattr(
+        galaxy, "untrained", set() if repaired and n == 2 else {31}
+    )
+    assert galaxy.run() == int(not repaired)
+    assert galaxy.tray_resets == (2 if repaired else 3)
+    fault = f"chip {LAST} (tray 4) cannot be used (GDDR training failure) after"
+    assert fault in capsys.readouterr().out
 
 
 def test_umd_is_asked_when_there_is_no_heartbeat_file(galaxy):

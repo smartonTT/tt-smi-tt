@@ -614,9 +614,9 @@ def _silent_arcs(chips: dict) -> List[str]:
 
 
 def _glx_link_faults(chips: dict) -> dict:
-    """{BDF: fault} of the chips with an Ethernet port to a chip in this box that is not
-    up after 15 s. The port's heartbeat must move too: its firmware can stand still while
-    the status says up."""
+    """{BDF: fault} of a chip that did not start, or else of those with an Ethernet port to
+    a chip in this box that is not up after 15 s. The port's heartbeat must move too: its
+    firmware can stand still while the status says up."""
     print("Waiting for the Ethernet links inside the box...")
     waiting = {bdf: list(GLX_IN_BOX_PORTS.get(int(bdf[6], 16), ())) for bdf in chips}
     devices, beats = {}, {}
@@ -626,6 +626,8 @@ def _glx_link_faults(chips: dict) -> dict:
             try:
                 if bdf not in devices:
                     devices[bdf] = TTDevice.create(chips[bdf])
+                    # Fails if the chip's own start-up did, such as its memory training
+                    devices[bdf].init_tt_device(timedelta(seconds=5))
                 for port in list(ports):
                     # Translated NOC coordinates of the port
                     status, beat = (
@@ -637,7 +639,8 @@ def _glx_link_faults(chips: dict) -> dict:
                     if beats.setdefault((bdf, port), beat) != beat and status == 1:
                         ports.remove(port)
             except Exception as e:  # from UMD; do not read this chip again
-                return {bdf: f"cannot be read ({e})"}
+                reason = str(e).split("\n")[0]  # the rest is a stack trace
+                return {bdf: f"cannot be used ({reason})"}
         down = {bdf: ports for bdf, ports in waiting.items() if ports}
         if not down or time.monotonic() >= deadline:
             return {b: f"has Ethernet port(s) {p} down" for b, p in down.items()}
