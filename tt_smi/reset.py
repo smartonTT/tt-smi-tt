@@ -8,7 +8,6 @@ Device-selection parsing for ``-r`` / ``--reset`` lives in
 :mod:`tt_smi.device_input`; this module focuses on the reset mechanism itself.
 """
 
-import datetime
 import glob
 import os
 import subprocess
@@ -28,12 +27,12 @@ from tt_smi.utils import (
     IoctlResetFlags,
     reset_device_ioctl,
 )
-from tt_smi import constants
-from tt_smi.constants import get_default_discovery_options
+from tt_smi.constants import BH_UBB_BUS_IDS, get_default_discovery_options
 from tt_smi.device_input import SmiDeviceInput, SmiDeviceTargetKind
 from pyluwen import (
     PciChip,
     pci_scan,
+    run_ubb_wait_for_driver_load,
 )
 from tt_umd import (
     WarmReset,
@@ -50,43 +49,26 @@ MINIMUM_DRIVER_VERSION_GALAXY_SECONDARY_BUS_RESET = "2.7.0"
 MINIMUM_BMC_VERSION_NO_RETIMER_RESET = "0.05.22"
 GLX_IPMI_OP_MODE_WITH_RETIMER = "0x0"
 GLX_IPMI_OP_MODE_NO_RETIMER = "0x3"
-GLX_EXPECTED_CHIPS = 32
-GLX_EXIT_CHIPS_MISSING = 4
-GLX_RESET_TRIES = 2
-GLX_RECOUNT_TIMEOUT_S = 5  # chips are back 1-3 s after the reset
-GLX_WORMHOLE_WAIT_S = 30  # Wormhole firmware boots slower: up to 90 s on a Galaxy
-GLX_WORMHOLE_RECOUNT_TIMEOUT_S = 120
-GLX_SYSFS_WRITE_TIMEOUT_S = 10  # the kernel can block such a write
-GLX_LINK_SPEED_TIMEOUT_S = 2  # a link starts at 2.5 GT/s and then speeds up
-# GT/s: some Blackhole Galaxies run their PCIe links at this on purpose, none slower
-GLX_MIN_LINK_SPEED = 16
-ALL_ONES = 0xFFFFFFFF  # what a read of a dead chip returns
-TELEMETRY_HEARTBEAT = 32  # UMD's tag TIMER_HEARTBEAT
-GLX_ARC_TIMEOUT_S = 3  # a running ARC moves its heartbeat about 10 times a second
-GLX_LINKS_TIMEOUT_S = 15  # links inside the box are up about 3 s after the chips
-# The Ethernet cores a Blackhole Galaxy uses (translated NOC coordinates; 2 more per chip
-# are not connected) and tt-umd's eth_status_t.port_status
-ETH_CORES = [(x, 25) for x in range(20, 30)]
-ETH_PORT_STATUS_ADDR = 0x7CC04
-ETH_TRAINING, ETH_UP, ETH_FAILED = 0, 1, 2  # 3 = not connected
-ETH_HEARTBEAT_ADDR = 0x7CC70  # its firmware counts this up, over 1000 times a second
-# Ports of a Blackhole Galaxy tray that go to a cable connector, by ASIC (1-8, the last
-# digit of the PCI bus). The other ports are wired to a chip in the same box.
-# From UBB_BLACKHOLE in tt-metal's tools/scaleout/board/board.cpp.
-GLX_CABLE_PORTS = {
-    1: (0, 1, 2, 3, 8, 9),
-    2: (0, 1, 8, 9),
-    3: (0, 1, 8, 9),
-    4: (0, 1, 8, 9),
-    5: (2, 3, 8, 9),
-    6: (8, 9),
-    7: (8, 9),
-    8: (8, 9),
-}
-GLX_ANY_CABLE_PORT = (0, 1, 2, 3, 8, 9)  # chip at an unexpected bus address
+GLX_CHIPS = 32
 SYSFS_PCI = "/sys/bus/pci"
-DEV_TENSTORRENT = "/dev/tenstorrent"
 PROC_TENSTORRENT = "/proc/driver/tenstorrent"
+# Ethernet ports of a Blackhole Galaxy that are wired to a chip in the same box, by ASIC
+# (last digit of the PCI bus). The others go to cable connectors, and one without a cable
+# never comes up. From UBB_BLACKHOLE in tt-metal's tools/scaleout/board/board.cpp.
+GLX_IN_BOX_PORTS = {
+    1: (4, 5, 6, 7),
+    2: (2, 3, 4, 5, 6, 7),
+    3: (2, 3, 4, 5, 6, 7),
+    4: (2, 3, 4, 5, 6, 7),
+    5: (0, 1, 4, 5, 6, 7),
+    6: (0, 1, 2, 3, 4, 5, 6, 7),
+    7: (0, 1, 2, 3, 4, 5, 6, 7),
+    8: (0, 1, 2, 3, 4, 5, 6, 7),
+}
+# From tt-umd's blackhole_eth.hpp (eth_status_t): its Python API cannot read these two
+ETH_PORT_STATUS_ADDR = 0x7CC04  # 1 = up
+ETH_HEARTBEAT_ADDR = 0x7CC70
+ALL_ONES = 0xFFFFFFFF  # what a read of a dead chip returns
 
 
 def _ipmi_output_is_param_out_of_range(output: str) -> bool:
@@ -217,7 +199,17 @@ def parallel_reset_device_ioctl(device_ids: List[int], flag: int) -> List[int]:
     return failed
 
 
-# Keep this function for now, but it's not used anywhere in the codebase.
+def timed_wait(seconds):
+    print("\033[93mWaiting for {} seconds: 0\033[0m".format(seconds), end='')
+    sys.stdout.flush()
+
+    for i in range(1, seconds + 1):
+        time.sleep(1)
+        print("\r\033[93mWaiting for {} seconds: {}\033[0m".format(seconds, i), end='')
+        sys.stdout.flush()
+    print()
+
+# Keep this function for now, but it's not used anywhere in the codebase. 
 # It is the check that is used in Funtest for Galaxy systems and we might need to reference it later.
 def check_wh_galaxy_eth_link_status(devices):
     """
@@ -255,6 +247,33 @@ def check_wh_galaxy_eth_link_status(devices):
                 CMD_LINE_COLOR.ENDC,
             )
         raise Exception("WH Galaxy Ethernet link errors detected!")
+
+def umd_ubb_wait_for_driver_load():
+    """
+    Wait for the driver to reload for UMD, try 100 times.
+    Similar to luwen's ubb_wait_for_driver_load but uses PCIDevice.enumerate_devices.
+    """
+    attempts = 0
+    expected_chip_count = 32
+
+    while attempts < 100:
+        device_count = 0
+        try:
+            devices = PCIDevice.enumerate_devices()
+            device_count = len(devices)
+            if device_count == expected_chip_count:
+                print(f"Driver loaded with {device_count} devices")
+                return
+        except Exception:
+            pass
+
+        print(f"Waiting for driver load ... {attempts} seconds (found {device_count} devices)")
+        time.sleep(1)
+        attempts += 1
+
+    raise Exception(
+        f"Driver not loaded with {expected_chip_count} devices after 100 seconds... giving up"
+    )
 
 def umd_pci_warm_reset(
     reset_input: SmiDeviceInput,
@@ -413,311 +432,300 @@ def pci_board_reset(
             sys.exit(1)
 
 
-def _glx_chips() -> tuple:
-    """Tenstorrent chips in sysfs: ({BDF: PCI device id} of every chip listed,
-    {BDF: /dev/tenstorrent index} of the chips that are back). A chip is back when its
-    config space answers (not all ones), the driver is bound, it has a device node and
-    PCI_COMMAND bit 6 is clear: tt-kmd's USER_RESET sets that bit as the reset marker
-    and POST_RESET fails while it is still set."""
-    known, present = {}, {}
-    for path in glob.glob(os.path.join(SYSFS_PCI, "devices", "*")):
-        bdf = os.path.basename(path)
+def _glx_nodes() -> dict:
+    """{BDF: /dev/tenstorrent index} of every chip on the bus, also of those that UMD
+    hides because of TT_VISIBLE_DEVICES: the tray reset hits them all."""
+    paths = glob.glob(f"{SYSFS_PCI}/drivers/tenstorrent/*/tenstorrent/tenstorrent!*")
+    return {path.split("/")[-3]: int(path.rsplit("!", 1)[1]) for path in paths}
+
+
+def _glx_chips(restored: bool = False) -> dict:
+    """The _glx_nodes whose PCIe link is up and whose reset marker (PCI_COMMAND bit 6, set
+    by USER_RESET) is cleared. With restored, only those that POST_RESET set up again
+    (memory space on, bit 1): the others must not be read."""
+    chips = {}
+    for bdf, index in _glx_nodes().items():
         try:
-            with open(os.path.join(path, "vendor")) as f:
-                if f.read().strip() != "0x1e52":
-                    continue
-            with open(os.path.join(path, "device")) as f:
-                known[bdf] = f.read().strip()
-            with open(os.path.join(path, "config"), "rb") as f:
+            with open(f"{SYSFS_PCI}/devices/{bdf}/config", "rb") as f:
                 config = f.read(6)
-            if (
-                config[:2] != b"\x52\x1e"
-                or int.from_bytes(config[4:6], "little") & 0x40
-            ):
-                continue
-            driver = os.readlink(os.path.join(path, "driver"))
-            nodes = glob.glob(os.path.join(path, "tenstorrent", "tenstorrent!*"))
-            if os.path.basename(driver) == "tenstorrent" and nodes:
-                index = int(os.path.basename(nodes[0]).split("!")[1])
-                # udev creates the device file a moment after the sysfs entry
-                node = os.path.join(DEV_TENSTORRENT, str(index))
-                if os.access(node, os.R_OK | os.W_OK):
-                    present[bdf] = index
-        except (OSError, ValueError):
+        except OSError:  # it dropped off the bus
             continue
-    return known, present
+        if config[:2] != b"\x52\x1e" or config[4] & 0x40:
+            continue
+        # udev creates the device file a moment after the sysfs entry
+        if os.access(f"/dev/tenstorrent/{index}", os.R_OK | os.W_OK):
+            if config[4] & 2 or not restored:
+                chips[bdf] = index
+    return chips
 
 
-def _wait_for_glx_chips(timeout_s: int) -> tuple:
-    """Recount every second until GLX_EXPECTED_CHIPS are back, or timeout_s passes.
-    Returns what _glx_chips returns."""
+def _is_blackhole_galaxy() -> bool:
+    for path in glob.glob(f"{SYSFS_PCI}/drivers/tenstorrent/*/device"):
+        with open(path) as f:
+            if f.read().strip() == "0xb140":
+                return True
+    return False
+
+
+def _wait_for_glx_chips(timeout_s: int = 5) -> dict:
+    """Wait until all chips are back, 1-5 s after the tray reset. Returns _glx_chips."""
     deadline = time.monotonic() + timeout_s
-    shown = None
     while True:
-        known, present = _glx_chips()
-        if len(present) != shown:
-            shown = len(present)
-            print(f"Recount after reset: {shown}/{GLX_EXPECTED_CHIPS} chips present")
-        if shown >= GLX_EXPECTED_CHIPS or time.monotonic() >= deadline:
-            return known, present
-        time.sleep(1)
-
-
-def _glx_links_down() -> List[int]:
-    """/dev/tenstorrent index of each chip whose config space reads all ones: the driver
-    still holds it, but its PCIe link is down."""
-    down = []
-    for node in glob.glob(
-        os.path.join(SYSFS_PCI, "devices", "*", "tenstorrent", "tenstorrent!*")
-    ):
-        try:
-            with open(os.path.join(node, "..", "..", "config"), "rb") as f:
-                if f.read(2) == b"\xff\xff":
-                    down.append(int(node.rsplit("!", 1)[1]))
-        except OSError:  # the driver let go of the chip meanwhile
-            continue
-    return down
-
-
-def _glx_slow_links(present: dict) -> dict:
-    """{BDF: fault} of the chips whose PCIe link came back below GLX_MIN_LINK_SPEED or
-    with lanes missing. Reads the port above the chip, not the chip."""
-
-    def port_value(bdf, name):
-        chip = os.path.realpath(os.path.join(SYSFS_PCI, "devices", bdf))
-        with open(os.path.join(os.path.dirname(chip), name)) as f:
-            return float(f.read().split()[0])
-
-    deadline = time.monotonic() + GLX_LINK_SPEED_TIMEOUT_S
-    while True:
-        slow = {}
-        for bdf in present:
-            try:
-                speed = port_value(bdf, "current_link_speed")
-                width = port_value(bdf, "current_link_width")
-                if speed < GLX_MIN_LINK_SPEED or width < port_value(
-                    bdf, "max_link_width"
-                ):
-                    slow[bdf] = f"has a slow PCIe link ({speed} GT/s x{width:.0f})"
-            except (OSError, ValueError):  # no port above the chip, or "Unknown"
-                continue
-        if not slow or time.monotonic() >= deadline:
-            return slow
-        time.sleep(0.1)
-
-
-def _glx_not_restored(present: dict) -> List[str]:
-    """BDFs of the chips that must not be read: off the bus again, or with memory space
-    off (PCI_COMMAND bit 1). POST_RESET does not turn that on for a chip that did not
-    take USER_RESET."""
-    off = []
-    for bdf in present:
-        try:
-            with open(os.path.join(SYSFS_PCI, "devices", bdf, "config"), "rb") as f:
-                config = f.read(6)
-            if config[:2] != b"\x52\x1e" or not config[4] & 2:
-                off.append(bdf)
-        except (OSError, IndexError):
-            off.append(bdf)
-    return off
-
-
-def _glx_silent_arcs(present: dict) -> tuple:
-    """(BDFs of the chips whose ARC does not answer: its heartbeat cannot be read or stands
-    still, those of them that must not be read again). The heartbeat comes from tt-kmd's
-    tt_heartbeat, or from UMD for a chip without that file: an older tt-kmd, or the ARC hung
-    while the driver was loading. A chip that reads all ones, or that UMD gives up on (hung
-    PCIe link or NOC, or no ARC), is not read again: that could crash the host."""
-    dead = set()
-
-    def heartbeat(bdf):
-        if bdf in dead:
-            return "unreadable"
-        path = f"{SYSFS_PCI}/devices/{bdf}/tenstorrent/tenstorrent!{present[bdf]}/tt_heartbeat"
-        try:
-            if os.path.exists(path):
-                with open(path) as f:
-                    value = f.read().strip()
-            else:
-                device = TTDevice.create(present[bdf])
-                device.init_tt_device(datetime.timedelta(seconds=GLX_ARC_TIMEOUT_S))
-                telemetry = device.get_arc_telemetry_reader()
-                value = str(telemetry.read_entry(TELEMETRY_HEARTBEAT))
-        except OSError:  # tt-kmd found no ARC, or not yet
-            return "unreadable"
-        except Exception:  # from UMD
-            value = str(ALL_ONES)
-        if value == str(ALL_ONES):
-            dead.add(bdf)
-            return "unreadable"
-        return value
-
-    first = {bdf: heartbeat(bdf) for bdf in present}
-    silent = list(present)
-    deadline = time.monotonic() + GLX_ARC_TIMEOUT_S
-    while True:
-        silent = [b for b in silent if heartbeat(b) in (first[b], "unreadable")]
-        if not silent or time.monotonic() >= deadline:
-            return sorted(silent), dead
-        time.sleep(0.1)
-
-
-def _glx_eth_ports(present: dict, beats: dict) -> tuple:
-    """({(BDF, port): port status} of the Ethernet ports (Blackhole), None), or as soon as
-    a chip fails or reads all ones: (the ports so far, BDF of that chip). A port that says
-    it is up counts as training until its heartbeat has moved from the one in beats, where
-    the first call puts it: the firmware can stand still, for seconds or for good."""
-    ports = {}
-    for bdf, index in present.items():
-        try:
-            device = TTDevice.create(index)
-            for port, (x, y) in enumerate(ETH_CORES):
-                status = device.noc_read32(x, y, ETH_PORT_STATUS_ADDR)
-                beat = device.noc_read32(x, y, ETH_HEARTBEAT_ADDR)
-                if ALL_ONES in (status, beat):
-                    return ports, bdf
-                if beats.setdefault((bdf, port), beat) == beat and status == ETH_UP:
-                    status = ETH_TRAINING
-                if status <= 3:
-                    ports[bdf, port] = status
-        except Exception:
-            return ports, bdf
-    return ports, None
-
-
-def _wait_for_glx_links(present: dict) -> dict:
-    """Wait until every port to a chip in this box is up. Cable ports are not waited for:
-    they come up some seconds later, and one without a partner never does.
-    Returns {BDF: fault} of the chips with in-box ports still down, or at once of the
-    first chip that stops answering: reading a hung chip can crash the host.
-    """
-    print("Waiting for the Ethernet links...")
-    deadline = time.monotonic() + GLX_LINKS_TIMEOUT_S
-    beats = {}
-    while True:
-        first = not beats
-        now, lost = _glx_eth_ports(present, beats)
-        if lost:
-            return {lost: "stopped answering"}
-        if first:  # a second look shows which heartbeats move
-            continue
-        in_box, cables = {}, 0
-        for bdf in sorted(present):
-            cable_ports = GLX_CABLE_PORTS.get(
-                int(bdf.split(":")[1], 16) & 0xF, GLX_ANY_CABLE_PORT
-            )
-            for port in range(len(ETH_CORES)):
-                status = now.get((bdf, port), ETH_TRAINING)
-                if port in cable_ports:
-                    cables += status in (ETH_TRAINING, ETH_FAILED)
-                elif status != ETH_UP:
-                    in_box.setdefault(bdf, []).append(port)
-        if not in_box or time.monotonic() >= deadline:
-            print(f"Ethernet ports up: {list(now.values()).count(ETH_UP)}")
-            if cables:
-                print(f"Cable ports not up yet, or without a partner: {cables}")
-            return {
-                b: f"has Ethernet port(s) {p} down (or their firmware stands still)"
-                for b, p in in_box.items()
-            }
+        chips = _glx_chips()
+        if len(chips) >= GLX_CHIPS or time.monotonic() >= deadline:
+            print(f"Recount after reset: {len(chips)}/{GLX_CHIPS} chips present")
+            return chips
         time.sleep(0.5)
 
 
-def _write_sysfs_pci(path: str, value: str) -> str:
-    """Write a file under /sys/bus/pci as root. Returns the fault, "" if there is none."""
-    # Not subprocess.run: after its timeout it waits for the process, and one stuck in
-    # the kernel cannot be killed
+def _write_sysfs_pci(path: str, value: str) -> None:
+    """Write a file under /sys/bus/pci as root. A failure only gets a warning: the
+    checks after POST_RESET name the chip that is still not right."""
     tee = subprocess.Popen(
         ["sudo", "-n", "tee", f"{SYSFS_PCI}/{path}"],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
         text=True,
     )
     try:
-        tee.communicate(value, timeout=GLX_SYSFS_WRITE_TIMEOUT_S)
-        return "failed (is sudo tee allowed?)" if tee.returncode else ""
+        # Not subprocess.run: it would wait for good for a write that hangs in the kernel
+        tee.communicate(value, timeout=10)
     except subprocess.TimeoutExpired:
-        return f"not done after {GLX_SYSFS_WRITE_TIMEOUT_S} s"
-
-
-def _rescan_pci() -> None:
-    """Let the kernel look for chips that are off the bus: a reset alone does not add them back."""
-    fault = _write_sysfs_pci("rescan", "1")
-    if fault:
+        pass
+    if tee.returncode != 0:
         print(
             CMD_LINE_COLOR.YELLOW,
-            f"Warning: PCI rescan {fault}. Continuing...",
+            f"Warning: could not write {SYSFS_PCI}/{path} (is sudo tee allowed?)",
             CMD_LINE_COLOR.ENDC,
         )
 
 
-def _glx_odd_iommu_types() -> tuple:
-    """(the DMA type that the host set on its chips or "", the chips with another IOMMU
-    type). A chip that a rescan adds back has the kernel's default type instead, and
-    workloads cannot run on the mix."""
+def _odd_iommu_types() -> tuple:
+    """(IOMMU type of most chips, the chips that have another one)"""
     types = {}
-    for bdf in sorted(_glx_chips()[0]):
+    for bdf in _glx_chips():
         try:
             with open(f"{SYSFS_PCI}/devices/{bdf}/iommu_group/type") as f:
                 types[bdf] = f.read().strip()
-        except OSError:
+        except OSError:  # no IOMMU
             types[bdf] = ""
-    dma_types = [t for t in types.values() if t.startswith("DMA")]
-    wanted = max(dma_types, key=dma_types.count, default="")
-    return wanted, [bdf for bdf in types if wanted and types[bdf] != wanted]
+    usual = max(types.values(), key=list(types.values()).count, default="")
+    return usual, [bdf for bdf in types if types[bdf] != usual]
 
 
-def _set_glx_iommu_type(bdf: str, index: int, iommu_type: str) -> bool:
-    """False when the kernel blocks a write: the next chip can then block too."""
-    print(f"Changing the IOMMU type of chip {bdf} back to {iommu_type}...")
-    fault, users_path = "", os.path.join(PROC_TENSTORRENT, str(index), "pids")
-    try:
-        with open(users_path) as f:
-            users = f.read().split()
-        if users:
-            fault = f"not done: process {', '.join(users)} has the chip open"
-    except OSError:
-        fault = f"not done: cannot read {users_path}"
-    if not fault:
-        # The kernel changes the type only while no driver holds the chip
+def _bring_glx_chips_back() -> dict:
+    """Wait for the chips after the tray reset and repair what the reset does not: a PCIe
+    link that stayed down, and a chip that is off the bus. Returns _glx_chips."""
+    chips = _wait_for_glx_chips()
+    down = [index for bdf, index in _glx_nodes().items() if bdf not in chips]
+    if down and should_use_secondary_bus_reset(True):
+        print(f"Resetting the PCIe link of {len(down)} chip(s)...")
+        failed = parallel_reset_device_ioctl(down, IoctlResetFlags.RESET_PCIE_LINK)
+        # The driver has already waited 10 s for a link that failed
+        chips = _wait_for_glx_chips(0 if failed else 5)
+    if len(_glx_nodes()) < GLX_CHIPS:
+        print("Chips are off the PCIe bus, rescanning it...")
+        _write_sysfs_pci("rescan", "1")
+        chips = _wait_for_glx_chips()
+
+    # A chip that a rescan added has the kernel's default IOMMU type. If the host set
+    # another one at boot, UMD refuses the mix. It can only change without a driver.
+    usual, odd = _odd_iommu_types()
+    for bdf in odd:
         try:
-            fault = _write_sysfs_pci("drivers/tenstorrent/unbind", bdf)
-            fault = fault or _write_sysfs_pci(
-                f"devices/{bdf}/iommu_group/type", iommu_type
+            with open(f"{PROC_TENSTORRENT}/{chips[bdf]}/pids") as f:
+                if f.read().strip():  # a process has the chip open
+                    continue
+        except (KeyError, OSError):
+            continue
+        print(f"Changing the IOMMU type of chip {bdf} to {usual}...")
+        _write_sysfs_pci("drivers/tenstorrent/unbind", bdf)
+        _write_sysfs_pci(f"devices/{bdf}/iommu_group/type", usual)
+        _write_sysfs_pci("drivers/tenstorrent/bind", bdf)
+    return _wait_for_glx_chips() if odd else chips
+
+
+def _silent_arcs(chips: dict) -> List[str]:
+    """The chips whose ARC heartbeat, about 10 a second, does not move within 3 s."""
+
+    def heartbeat(bdf):
+        try:
+            with open(
+                f"{SYSFS_PCI}/devices/{bdf}/tenstorrent/tenstorrent!{chips[bdf]}/tt_heartbeat"
+            ) as f:
+                return int(f.read())
+        except (OSError, ValueError):  # not running yet
+            return None
+
+    first = {bdf: heartbeat(bdf) for bdf in chips}
+    if set(first.values()) == {None}:  # tt-kmd is too old to show it
+        return []
+    silent = list(chips)
+    deadline = time.monotonic() + 3
+    while silent and time.monotonic() < deadline:
+        time.sleep(0.1)
+        silent = [
+            bdf
+            for bdf in silent
+            # Never read a dead chip again: that can crash the host
+            if first[bdf] == ALL_ONES or heartbeat(bdf) in (first[bdf], None, ALL_ONES)
+        ]
+    return silent
+
+
+def _glx_link_faults(chips: dict) -> dict:
+    """{BDF: fault} of the chips with an Ethernet port to a chip in this box that is not
+    up after 15 s. The port's heartbeat must move too: its firmware can stand still while
+    the status says up."""
+    print("Waiting for the Ethernet links inside the box...")
+    waiting = {bdf: list(GLX_IN_BOX_PORTS.get(int(bdf[6], 16), ())) for bdf in chips}
+    devices, beats = {}, {}
+    deadline = time.monotonic() + 15
+    while True:
+        for bdf, ports in waiting.items():
+            try:
+                if bdf not in devices:
+                    devices[bdf] = TTDevice.create(chips[bdf])
+                for port in list(ports):
+                    # Translated NOC coordinates of the port
+                    status, beat = (
+                        devices[bdf].noc_read32(20 + port, 25, addr)
+                        for addr in (ETH_PORT_STATUS_ADDR, ETH_HEARTBEAT_ADDR)
+                    )
+                    if ALL_ONES in (status, beat):
+                        return {bdf: "stopped answering"}
+                    if beats.setdefault((bdf, port), beat) != beat and status == 1:
+                        ports.remove(port)
+            except Exception as e:  # from UMD; do not read this chip again
+                return {bdf: f"cannot be read ({e})"}
+        down = {bdf: ports for bdf, ports in waiting.items() if ports}
+        if not down or time.monotonic() >= deadline:
+            return {b: f"has Ethernet port(s) {p} down" for b, p in down.items()}
+        time.sleep(0.2)
+
+
+def _warn_of_slow_pcie(chips: dict) -> None:
+    """A slow PCIe link is no failure: the chip works. Some Galaxies run at 16 GT/s on
+    purpose, none slower. The port above the chip knows how many lanes it should have.
+    """
+    for bdf in chips:
+        port = os.path.dirname(os.path.realpath(f"{SYSFS_PCI}/devices/{bdf}"))
+        try:
+            speed, width, lanes = (
+                float(open(f"{port}/{name}").read().split()[0])
+                for name in (
+                    "current_link_speed",
+                    "current_link_width",
+                    "max_link_width",
+                )
             )
-        finally:
-            bind_fault = _write_sysfs_pci("drivers/tenstorrent/bind", bdf)
-            fault = ", ".join(filter(None, [fault, bind_fault]))
-    if fault:
+        except (OSError, ValueError):  # no port above the chip, or "Unknown"
+            continue
+        if speed < 16 or width < lanes:
+            print(
+                CMD_LINE_COLOR.YELLOW,
+                f"Warning: chip {bdf} has a slow PCIe link ({speed} GT/s x{width:.0f}) after reset.",
+                CMD_LINE_COLOR.ENDC,
+            )
+
+
+def _glx_faults() -> dict:
+    """{BDF: fault} of a Blackhole Galaxy's chips after POST_RESET."""
+    chips = _glx_chips(restored=True)
+    silent = _silent_arcs(chips)
+    if silent and should_use_secondary_bus_reset(True):
+        # POST_RESET can come before a chip's ARC runs, and tt-kmd then leaves the chip
+        # half set up
+        print(f"The ARC of {len(silent)} chip(s) does not answer, trying again...")
+        for flag in (
+            IoctlResetFlags.USER_RESET,
+            IoctlResetFlags.RESET_PCIE_LINK,
+            IoctlResetFlags.POST_RESET,
+        ):
+            parallel_reset_device_ioctl([chips[bdf] for bdf in silent], flag)
+        chips = _glx_chips(restored=True)
+        silent = _silent_arcs(chips)
+    faults = dict.fromkeys(silent, "has an ARC that does not answer")
+    if len(chips) < GLX_CHIPS:
+        buses = [base + i for base in BH_UBB_BUS_IDS.values() for i in range(1, 9)]
+        for bdf in {f"0000:{bus:02x}:00.0" for bus in buses} - set(chips):
+            faults[bdf] = "did not come back"
+    usual, odd = _odd_iommu_types()
+    for bdf in odd:
+        faults[bdf] = f"has another IOMMU type than the others ({usual})"
+    if not faults:
+        faults = _glx_link_faults(chips)
+        _warn_of_slow_pcie(chips)
+    return faults
+
+
+def glx_6u_trays_reset(
+    reinit: bool = True,
+    ubb_num: str = "0xF",
+    dev_num: str = "0xFF",
+    op_mode: str = GLX_IPMI_OP_MODE_NO_RETIMER,
+    reset_time: str = "0xF",
+    print_status: bool = True,
+    use_umd: bool = False,
+    tries: int = 2,
+):
+    """
+    Reset the ASICs on the galaxy systems with the following steps:
+    1. Perform USER_RESET ioctl on all chips
+    2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
+    3. Wait until all chips are back (Wormhole: wait for 30s first)
+    4. Perform POST_RESET ioctl on all chips
+    5. Blackhole: check the chips, and start again if one has a fault
+    6. Reinit all chips
+
+    Args:
+        reinit: Whether to reinitialize the chips after reset.
+        ubb_num: The UBB number to reset. 0x0~0xF (bit map)
+        dev_num: The device number to reset. 0x0~0xFF(bit map)
+        op_mode: IPMI operation mode. 0x3 = reset without PCIe retimer (BMC v0.05.22+).
+        reset_time: The reset time to use. resolution 10ms (ex. 0xF => 15 => 150ms)
+        print_status: Whether to print out animations while detecting chips.
+        use_umd: Whether to enumerate/reinit with UMD or pyluwen.
+        tries: How often to reset a Blackhole Galaxy at most.
+    """
+    # First, check if we're trying to do anything other than a full reset
+    if (
+        ubb_num != "0xF"
+        or dev_num != "0xFF"
+        or op_mode != GLX_IPMI_OP_MODE_NO_RETIMER
+        or reset_time != "0xF"
+    ):
         print(
-            CMD_LINE_COLOR.YELLOW,
-            f"Warning: IOMMU type change {fault}. Continuing...",
+            CMD_LINE_COLOR.RED,
+            "Error: Galaxy 6U IPMI reset only supports full Galaxy reset ",
+            f"(ubb_num=0xF, dev_num=0xFF, op_mode={GLX_IPMI_OP_MODE_NO_RETIMER}, reset_time=0xF)",
             CMD_LINE_COLOR.ENDC,
         )
-    return "not done after" not in fault
+        sys.exit(1)
+    print(
+        CMD_LINE_COLOR.PURPLE,
+        "Resetting WH Galaxy trays with reset command...",
+        CMD_LINE_COLOR.ENDC,
+    )
 
+    blackhole = _is_blackhole_galaxy()
+    if blackhole:
+        device_ids = list(_glx_nodes().values())
+    elif use_umd:
+        device_ids = list(PCIDevice.enumerate_devices())
+    else:
+        device_ids = pci_scan()
 
-def _glx_reset_once(known_before: dict, never_lost: set) -> int:
-    """One Galaxy reset, steps 1-6 of glx_6u_trays_reset. Returns the exit code: 0 when all
-    chips are back, took POST_RESET, their ARCs answer and their links
-    are up. Names the chips at fault. Takes the chips that are off the PCIe bus out of
-    never_lost."""
-    # Not from UMD: with TT_VISIBLE_DEVICES set it leaves chips out, but all are reset
-    nodes = glob.glob(f"{DEV_TENSTORRENT}/[0-9]*")
-    device_ids = sorted(int(os.path.basename(node)) for node in nodes)
-
-    link_reset = should_use_secondary_bus_reset(True)
-    if link_reset:
+    if should_use_secondary_bus_reset(True):
         print(
             CMD_LINE_COLOR.BLUE,
             f"Issuing RESET_PCIE_LINK on {len(device_ids)} devices before IPMI reset...",
             CMD_LINE_COLOR.ENDC,
         )
-        # Not for a link that is down: the driver would wait 10 s for it
-        down = _glx_links_down()
+        # Not for a chip that is down already: the driver would wait 10 s for its link
         for interface_id in parallel_reset_device_ioctl(
-            [i for i in device_ids if i not in down], IoctlResetFlags.RESET_PCIE_LINK
+            list(_glx_chips().values()) if blackhole else device_ids,
+            IoctlResetFlags.RESET_PCIE_LINK,
         ):
             print(
                 CMD_LINE_COLOR.YELLOW,
@@ -741,198 +749,48 @@ def _glx_reset_once(known_before: dict, never_lost: set) -> int:
 
     # IPMI reset without PCIe retimer (BMC v0.05.22+). Do not fall back to
     # op_mode 0x0 — that asserts RST_RETIMER_PERST_N and can drop NVMe.
-    run_galaxy_ipmi_reset()
-    wormhole = "0x401e" in {**known_before, **_glx_chips()[0]}.values()
-    if wormhole:
-        time.sleep(GLX_WORMHOLE_WAIT_S)
-    known, present = _wait_for_glx_chips(
-        GLX_WORMHOLE_RECOUNT_TIMEOUT_S if wormhole else GLX_RECOUNT_TIMEOUT_S
-    )
-    slow = _glx_slow_links(present) if link_reset and not wormhole else {}
-    bad_links = _glx_links_down() + [present[bdf] for bdf in slow]
-    if link_reset and bad_links:
-        print(f"Resetting the PCIe link of {len(bad_links)} chip(s), down or slow...")
-        failed = parallel_reset_device_ioctl(bad_links, IoctlResetFlags.RESET_PCIE_LINK)
-        # The driver has already waited 10 s for a link that failed
-        known, present = _wait_for_glx_chips(0 if failed else GLX_RECOUNT_TIMEOUT_S)
-    if len(known) < GLX_EXPECTED_CHIPS:
-        # Not before the reset: that could bring back a hung chip and crash the host
-        print("Chips are off the PCIe bus, rescanning it...")
-        never_lost.intersection_update(known)
-        _rescan_pci()
-        known, present = _wait_for_glx_chips(GLX_RECOUNT_TIMEOUT_S)
-    # Now, because nothing has opened the added chips yet. In every try: a chip can take
-    # longer to come back than the wait after the rescan
-    iommu_type, odd = _glx_odd_iommu_types()
-    added = [bdf for bdf in odd if bdf in present and bdf not in never_lost]
-    for bdf in added:
-        if not _set_glx_iommu_type(bdf, present[bdf], iommu_type):
-            never_lost.update(added)  # leave them alone in the next tries too
-            break
-    if added:
-        known, present = _wait_for_glx_chips(GLX_RECOUNT_TIMEOUT_S)
-    wormhole = wormhole or "0x401e" in known.values()
+    run_galaxy_ipmi_reset(ubb_num, dev_num, op_mode, reset_time)
+    if not blackhole:
+        timed_wait(30)
+        # This function waits for all 32 chips to reappear on the bus.
+        run_ubb_wait_for_driver_load()
 
-    # Issue POST_RESET ioctl on the devices that came back
+    # Issue POST_RESET ioctl on all devices after they reappear
+    if blackhole:
+        post_reset_ids = list(_bring_glx_chips_back().values())
+    elif use_umd:
+        post_reset_ids = list(PCIDevice.enumerate_devices())
+    else:
+        post_reset_ids = pci_scan()
     print(
         CMD_LINE_COLOR.BLUE,
-        f"Issuing POST_RESET on {len(present)} devices after IPMI reset...",
+        f"Issuing POST_RESET on {len(post_reset_ids)} devices after IPMI reset...",
         CMD_LINE_COLOR.ENDC,
     )
     post_reset_failed = parallel_reset_device_ioctl(
-        sorted(present.values()), IoctlResetFlags.POST_RESET
+        post_reset_ids, IoctlResetFlags.POST_RESET
     )
-    faults = {}
-    if not wormhole:
-
-        def silent_arcs(chips):
-            off = _glx_not_restored(chips)
-            faults.update(dict.fromkeys(off, "was not set up again by the driver"))
-            skip = [*off, *(b for b in chips if chips[b] in post_reset_failed)]
-            return _glx_silent_arcs({b: chips[b] for b in chips if b not in skip})
-
-        silent, dead = silent_arcs(present)
-        again = {bdf: present[bdf] for bdf in silent if bdf not in dead}
-        if again and link_reset:
-            # POST_RESET can come before a chip's ARC runs. tt-kmd then leaves the chip half
-            # set up; only a new USER_RESET, link reset and POST_RESET set it up again.
-            print(f"The ARC of {len(again)} chip(s) does not answer, trying again...")
-            ids = list(again.values())
-            parallel_reset_device_ioctl(ids, IoctlResetFlags.USER_RESET)
-            parallel_reset_device_ioctl(ids, IoctlResetFlags.RESET_PCIE_LINK)
-            post_reset_failed += parallel_reset_device_ioctl(
-                ids, IoctlResetFlags.POST_RESET
-            )
-            silent = [*dead, *silent_arcs(again)[0]]
-        faults.update(dict.fromkeys(silent, "ARC does not answer"))
-        for bdf, fault in _glx_slow_links(present).items():
-            print(
-                CMD_LINE_COLOR.YELLOW,
-                f"Warning: chip {bdf} {fault} after reset. Data moves to and from it slower.",
-                CMD_LINE_COLOR.ENDC,
-            )
     for interface_id in post_reset_failed:
         print(
             CMD_LINE_COLOR.RED,
             f"Error: POST_RESET failed for device /dev/tenstorrent/{interface_id}.",
             CMD_LINE_COLOR.ENDC,
         )
-
-    ubb_bus_ids = constants.WH_UBB_BUS_IDS if wormhole else constants.BH_UBB_BUS_IDS
-    if len(present) < GLX_EXPECTED_CHIPS:
-        known.update(known_before)
-        if not wormhole:
-            # A chip already off the bus before the reset is in neither list: derive
-            # it from the tray layout, 8 chips per tray at bus base + 1..8. Blackhole
-            # only: the Wormhole Galaxy's chip addresses are not assumed.
-            domain = next(iter(known), "0000:").split(":")[0]
-            for base in ubb_bus_ids.values():
-                for i in range(1, 9):
-                    known.setdefault(f"{domain}:{base + i:02x}:00.0", "")
-        for bdf in sorted(set(known) - set(present)):
-            faults[bdf] = "did not come back (or kept its reset marker)"
-    elif not (wormhole or faults or post_reset_failed):
-        faults = _wait_for_glx_links(present)
-    for bdf, fault in faults.items():
+    faults = _glx_faults() if blackhole else {}
+    for bdf, fault in sorted(faults.items()):
         tray_bus = int(bdf.split(":")[1], 16) & 0xF0
-        tray = next((t for t, base in ubb_bus_ids.items() if base == tray_bus), "?")
+        tray = next((t for t, bus in BH_UBB_BUS_IDS.items() if bus == tray_bus), "?")
         print(
             CMD_LINE_COLOR.RED,
             f"Error: chip {bdf} (tray {tray}) {fault} after reset.",
             CMD_LINE_COLOR.ENDC,
         )
-    if len(present) < GLX_EXPECTED_CHIPS:
-        print(
-            CMD_LINE_COLOR.RED,
-            f"Only {len(present)}/{GLX_EXPECTED_CHIPS} chips back.",
-            CMD_LINE_COLOR.ENDC,
+    if blackhole and (faults or post_reset_failed) and tries > 1:
+        print(CMD_LINE_COLOR.YELLOW, "Resetting again...", CMD_LINE_COLOR.ENDC)
+        return glx_6u_trays_reset(
+            reinit, print_status=print_status, use_umd=use_umd, tries=tries - 1
         )
-        return GLX_EXIT_CHIPS_MISSING
-    return int(bool(post_reset_failed or faults))
-
-
-def glx_6u_trays_reset(
-    reinit: bool = True,
-    ubb_num: str = "0xF",
-    dev_num: str = "0xFF",
-    op_mode: str = GLX_IPMI_OP_MODE_NO_RETIMER,
-    reset_time: str = "0xF",
-    print_status: bool = True,
-    use_umd: bool = False,
-    tries: int = GLX_RESET_TRIES,
-):
-    """
-    Reset the ASICs on the galaxy systems with the following steps:
-    1. Perform RESET_PCIE_LINK (tt-kmd 2.7.0 on) and USER_RESET ioctls on
-       all chips. Nothing before the reset reads a chip's registers or rescans the
-       bus: a hung chip could crash the host
-    2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
-    3. Recount every second until all 32 chips are back
-       (config answers, driver bound, reset marker cleared), then reset the PCIe link of
-       chips that do not answer or came back with a slow link once, and rescan the bus
-       if chips are off it. Give the chips added back the IOMMU type of the others
-    4. Perform POST_RESET ioctl on the chips that are back
-    5. Check that every chip's ARC heartbeat moves (a chip whose ARC does not answer gets
-       one more USER_RESET, link reset and POST_RESET). Warn of a PCIe link still slow
-    6. Wait up to GLX_LINKS_TIMEOUT_S until every Ethernet link inside the box is up
-       (Wormhole: wait 30 s before step 3, skip the slow links and steps 5 and 6)
-    7. If anything failed, start again, up to `tries` times
-    8. Check that all chips have the same IOMMU type
-    9. Reinit all chips
-    Exits GLX_EXIT_CHIPS_MISSING (4) naming each chip not back, by BDF and tray, when
-    the last try still left one missing.
-
-    Args:
-        reinit: Whether to reinitialize the chips after reset.
-        ubb_num: The UBB number to reset. 0x0~0xF (bit map)
-        dev_num: The device number to reset. 0x0~0xFF(bit map)
-        op_mode: IPMI operation mode. 0x3 = reset without PCIe retimer (BMC v0.05.22+).
-        reset_time: The reset time to use. resolution 10ms (ex. 0xF => 15 => 150ms)
-        print_status: Whether to print out animations while detecting chips.
-        use_umd: Whether to enumerate/reinit with UMD or pyluwen.
-        tries: How often to reset at most.
-    """
-    # First, check if we're trying to do anything other than a full reset
-    if (
-        ubb_num != "0xF"
-        or dev_num != "0xFF"
-        or op_mode != GLX_IPMI_OP_MODE_NO_RETIMER
-        or reset_time != "0xF"
-    ):
-        print(
-            CMD_LINE_COLOR.RED,
-            "Error: Galaxy 6U IPMI reset only supports full Galaxy reset ",
-            f"(ubb_num=0xF, dev_num=0xFF, op_mode={GLX_IPMI_OP_MODE_NO_RETIMER}, reset_time=0xF)",
-            CMD_LINE_COLOR.ENDC,
-        )
-        sys.exit(1)
-    print(
-        CMD_LINE_COLOR.PURPLE,
-        "Resetting WH Galaxy trays with reset command...",
-        CMD_LINE_COLOR.ENDC,
-    )
-
-    known_before, _ = _glx_chips()
-    never_lost = set(known_before)
-    for attempt in range(1, tries + 1):
-        code = _glx_reset_once(known_before, never_lost)
-        if code == 0:
-            break
-        if attempt == tries:
-            sys.exit(code)
-        print(
-            CMD_LINE_COLOR.YELLOW,
-            f"Resetting again (try {attempt + 1} of {tries})...",
-            CMD_LINE_COLOR.ENDC,
-        )
-    iommu_type, odd = _glx_odd_iommu_types()
-    for bdf in odd:
-        print(
-            CMD_LINE_COLOR.RED,
-            f"Error: chip {bdf} does not have the IOMMU type {iommu_type} of the others: workloads can fail. Reboot the host.",
-            CMD_LINE_COLOR.ENDC,
-        )
-    if odd:
+    if faults or post_reset_failed:
         sys.exit(1)
 
     print(

@@ -116,13 +116,6 @@ def parse_args():
         dest="glx_reset",
     )
     parser.add_argument(
-        "--glx_reset_tries",
-        default=2,
-        type=int,
-        choices=(1, 2, 3),
-        help="How often -glx_reset resets at most until every check passes (default: 2)",
-    )
-    parser.add_argument(
         "-glx_reset_auto",
         "--galaxy_6u_trays_reset_auto",
         default=False,
@@ -241,10 +234,10 @@ def main():
         sys.exit(0)
     # Handle ubb reset without backend
     if args.glx_reset:
-        # Galaxy reset; resets again by itself while chips are missing
+        # Galaxy reset; a Blackhole Galaxy with a fault is reset a second time
         try:
             # reinit has to be enabled to detect devices post reset
-            glx_6u_trays_reset(reinit=not(args.no_reinit), print_status=is_tty, use_umd=not args.use_luwen, tries=args.glx_reset_tries)
+            glx_6u_trays_reset(reinit=not(args.no_reinit), print_status=is_tty, use_umd=not args.use_luwen)
         except Exception as e:
             print(
                 CMD_LINE_COLOR.RED,
