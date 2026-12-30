@@ -107,7 +107,12 @@ class Galaxy:
                 return 7 if status == "stuck" else next(self.beats)
             return 1 if status == "stuck" else status
 
+        def init_tt_device(timeout):
+            if index in self.silent:
+                raise RuntimeError("ARC not started")
+
         chip.noc_read32 = noc_read32
+        chip.init_tt_device = init_tt_device
         return chip
 
     def run(self, **kwargs):
@@ -230,11 +235,13 @@ def test_silent_arc_is_set_up_again(galaxy, capsys, repaired):
     assert ("ARC that does not answer" in capsys.readouterr().out) != repaired
 
 
-def test_old_driver_without_heartbeat_file(galaxy):
-    for index, bdf in enumerate(BDFS):
-        (galaxy.dev(bdf) / f"tenstorrent/tenstorrent!{index}/tt_heartbeat").unlink()
-    galaxy.silent = set(ALL)
-    assert reset._silent_arcs(reset._glx_chips()) == []
+def test_umd_is_asked_when_there_is_no_heartbeat_file(galaxy):
+    # tt-kmd did not add the file for these two; only the ARC of the first one runs
+    for index in (3, 4):
+        path = f"tenstorrent/tenstorrent!{index}/tt_heartbeat"
+        (galaxy.dev(BDFS[index]) / path).unlink()
+    galaxy.silent = {4}
+    assert reset._silent_arcs(reset._glx_chips()) == [BDFS[4]]
 
 
 # ASIC 1 of a tray: ports 0-3, 8 and 9 go to cable connectors, 4-7 to chips in the box

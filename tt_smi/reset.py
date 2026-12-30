@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import List
 
 from tt_tools_common.ui_common.themes import CMD_LINE_COLOR
@@ -549,28 +550,41 @@ def _silent_arcs(chips: dict) -> List[str]:
     """The chips whose ARC heartbeat, about 10 a second, does not move within 3 s."""
 
     def heartbeat(bdf):
-        try:
-            with open(
-                f"{SYSFS_PCI}/devices/{bdf}/tenstorrent/tenstorrent!{chips[bdf]}/tt_heartbeat"
-            ) as f:
-                return int(f.read())
-        except (OSError, ValueError):  # not running yet
-            return None
+        with open(
+            f"{SYSFS_PCI}/devices/{bdf}/tenstorrent/tenstorrent!{chips[bdf]}/tt_heartbeat"
+        ) as f:
+            return int(f.read())
 
-    first = {bdf: heartbeat(bdf) for bdf in chips}
-    if set(first.values()) == {None}:  # tt-kmd is too old to show it
-        return []
-    silent = list(chips)
+    first, dead = {}, []
+    for bdf in chips:
+        try:
+            first[bdf] = heartbeat(bdf)
+        except FileNotFoundError:
+            # tt-kmd adds the file when it loads, if the ARC answers then: ask UMD instead
+            try:
+                TTDevice.create(chips[bdf]).init_tt_device(timedelta(seconds=3))
+            except Exception:
+                dead.append(bdf)
+        except OSError:  # not running yet
+            first[bdf] = None
+
+    def silent(bdf):
+        if first[bdf] == ALL_ONES:  # dead: another read can crash the host
+            return True
+        try:
+            now = heartbeat(bdf)
+        except OSError:
+            return True
+        if now == ALL_ONES:
+            first[bdf] = now
+        return now == first[bdf]
+
+    waiting = list(first)
     deadline = time.monotonic() + 3
-    while silent and time.monotonic() < deadline:
+    while waiting and time.monotonic() < deadline:
         time.sleep(0.1)
-        silent = [
-            bdf
-            for bdf in silent
-            # Never read a dead chip again: that can crash the host
-            if first[bdf] == ALL_ONES or heartbeat(bdf) in (first[bdf], None, ALL_ONES)
-        ]
-    return silent
+        waiting = [bdf for bdf in waiting if silent(bdf)]
+    return dead + waiting
 
 
 def _glx_link_faults(chips: dict) -> dict:
