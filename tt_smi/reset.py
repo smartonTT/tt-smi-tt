@@ -542,7 +542,9 @@ def _bring_glx_chips_back() -> dict:
     nodes = _glx_nodes()
     if len(nodes) < GLX_CHIPS:
         missing = [bdf for bdf in GLX_BDFS if bdf not in nodes]
-        print(f"Rescanning the PCIe bus for {len(missing)} chip(s): {', '.join(missing)}")
+        print(
+            f"Rescanning the PCIe bus for {len(missing)} chip(s): {', '.join(missing)}"
+        )
         _rescan_glx_chips(missing)
         chips = _wait_for_glx_chips()
     return chips
@@ -674,9 +676,7 @@ def _glx_faults() -> dict:
     if silent and should_use_secondary_bus_reset(True):
         # POST_RESET can come before a chip's ARC runs, and tt-kmd then leaves the chip
         # half set up
-        print(
-            f"Resetting {len(silent)} chip(s) with a silent ARC: {', '.join(silent)}"
-        )
+        print(f"Resetting {len(silent)} chip(s) with a silent ARC: {', '.join(silent)}")
         for flag in (
             IoctlResetFlags.USER_RESET,
             IoctlResetFlags.RESET_PCIE_LINK,
