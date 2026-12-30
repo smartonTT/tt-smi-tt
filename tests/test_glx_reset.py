@@ -17,6 +17,7 @@ BDFS = [
     f"0000:{base + i:02x}:00.0" for base in (0, 0x40, 0xC0, 0x80) for i in range(1, 9)
 ]
 LAST = BDFS[31]  # 0000:88:00.0, tray 4
+RESCAN = ("devices/port-0000:88:00.0/rescan", "1")
 OK, MARKER, NOT_RESTORED = b"\x06\x04", b"\x40\x00", b"\x00\x00"  # PCI_COMMAND
 
 
@@ -61,9 +62,14 @@ class Galaxy:
             ("max_link_width", "8"),
         ):
             (port / name).write_text(value)
-        for link in (self.dev(bdf), self.root / "drivers/tenstorrent" / bdf):
+        (port / "secondary_bus_number").write_text(f"{int(bdf[5:7], 16)}")
+        for link, target in (
+            (self.dev(bdf), chip),
+            (self.root / "drivers/tenstorrent" / bdf, chip),
+            (self.root / "devices" / port.name, port),
+        ):
             if not link.is_symlink():
-                os.symlink(chip, link)
+                os.symlink(target, link)
         self.config(bdf, OK)
 
     def remove(self, bdf):
@@ -153,7 +159,7 @@ def test_lost_chip_is_named_and_the_others_can_be_used(galaxy, capsys):
     galaxy.remove(LAST)
     assert galaxy.run() == 1
     assert galaxy.sent(Flag.POST_RESET) == [ALL[:31]] * 2
-    assert galaxy.writes == [("rescan", "1")] * 2
+    assert galaxy.writes == [RESCAN] * 2
     assert f"chip {LAST} (tray 4) did not come back" in capsys.readouterr().out
     assert galaxy.now < 25
 
@@ -167,7 +173,7 @@ def test_chip_that_only_the_second_reset_brings_back(galaxy):
 @pytest.mark.parametrize("held", [False, True])
 def test_rescanned_chip_gets_the_iommu_type_of_the_others(galaxy, capsys, held):
     def on_write(path, value):
-        if path == "rescan":
+        if path == RESCAN[0]:
             galaxy.add(LAST, iommu="identity")
             (galaxy.root / "31/pids").write_text("123\n" if held else "")
         elif path.endswith("type"):
@@ -177,7 +183,7 @@ def test_rescanned_chip_gets_the_iommu_type_of_the_others(galaxy, capsys, held):
     galaxy.on_write = on_write
     assert galaxy.run() == int(held)
     if held:  # never take the driver from a chip in use
-        assert galaxy.writes == [("rescan", "1")]
+        assert galaxy.writes == [RESCAN]
         assert "another IOMMU type than the others (DMA-FQ)" in capsys.readouterr().out
     else:
         assert galaxy.tray_resets == 1
@@ -186,6 +192,20 @@ def test_rescanned_chip_gets_the_iommu_type_of_the_others(galaxy, capsys, held):
             (f"devices/{LAST}/iommu_group/type", "DMA-FQ"),
             ("drivers/tenstorrent/bind", LAST),
         ]
+
+
+def test_odd_iommu_type_is_changed_only_after_post_reset(galaxy):
+    """Before POST_RESET the chip has no BARs: a driver that binds then loses it."""
+
+    def on_write(path, value):
+        assert galaxy.sent(Flag.POST_RESET) == [ALL]
+        if path.endswith("type"):
+            (galaxy.dev(LAST) / "iommu_group/type").write_text(value)
+
+    galaxy.add(LAST, iommu="identity")
+    galaxy.on_write = on_write
+    assert galaxy.run() == 0
+    assert galaxy.tray_resets == 1 and len(galaxy.writes) == 3
 
 
 def test_pcie_link_that_stayed_down_is_reset(galaxy):

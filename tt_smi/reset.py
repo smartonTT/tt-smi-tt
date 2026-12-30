@@ -51,6 +51,7 @@ MINIMUM_BMC_VERSION_NO_RETIMER_RESET = "0.05.22"
 GLX_IPMI_OP_MODE_WITH_RETIMER = "0x0"
 GLX_IPMI_OP_MODE_NO_RETIMER = "0x3"
 GLX_CHIPS = 32
+GLX_BUSES = [base + i for base in BH_UBB_BUS_IDS.values() for i in range(1, 9)]
 SYSFS_PCI = "/sys/bus/pci"
 PROC_TENSTORRENT = "/proc/driver/tenstorrent"
 # Ethernet ports of a Blackhole Galaxy that are wired to a chip in the same box, by ASIC
@@ -501,6 +502,17 @@ def _write_sysfs_pci(path: str, value: str) -> None:
         )
 
 
+def _rescan_glx_chips() -> None:
+    """Rescan the PCIe port above each chip that is off the bus. Some hosts allow sudo
+    for these files only, not for /sys/bus/pci/rescan."""
+    nodes = _glx_nodes()
+    for path in glob.glob(f"{SYSFS_PCI}/devices/*/secondary_bus_number"):
+        with open(path) as f:
+            bus = int(f.read())
+        if bus in GLX_BUSES and f"0000:{bus:02x}:00.0" not in nodes:
+            _write_sysfs_pci(f"devices/{path.split('/')[-2]}/rescan", "1")
+
+
 def _odd_iommu_types() -> tuple:
     """(IOMMU type of most chips, the chips that have another one)"""
     types = {}
@@ -526,11 +538,16 @@ def _bring_glx_chips_back() -> dict:
         chips = _wait_for_glx_chips(0 if failed else 5)
     if len(_glx_nodes()) < GLX_CHIPS:
         print("Chips are off the PCIe bus, rescanning it...")
-        _write_sysfs_pci("rescan", "1")
+        _rescan_glx_chips()
         chips = _wait_for_glx_chips()
+    return chips
 
-    # A chip that a rescan added has the kernel's default IOMMU type. If the host set
-    # another one at boot, UMD refuses the mix. It can only change without a driver.
+
+def _repair_iommu_types(chips: dict) -> bool:
+    """A chip that a rescan added has the kernel's default IOMMU type. If the host set
+    another one at boot, UMD refuses the mix. It can only change without a driver, and not
+    before POST_RESET: until then the chip has no BARs and a driver cannot start on it.
+    Returns whether there was such a chip."""
     usual, odd = _odd_iommu_types()
     for bdf in odd:
         try:
@@ -543,7 +560,9 @@ def _bring_glx_chips_back() -> dict:
         _write_sysfs_pci("drivers/tenstorrent/unbind", bdf)
         _write_sysfs_pci(f"devices/{bdf}/iommu_group/type", usual)
         _write_sysfs_pci("drivers/tenstorrent/bind", bdf)
-    return _wait_for_glx_chips() if odd else chips
+    if odd:
+        _wait_for_glx_chips()
+    return bool(odd)
 
 
 def _silent_arcs(chips: dict) -> List[str]:
@@ -659,10 +678,12 @@ def _glx_faults() -> dict:
             parallel_reset_device_ioctl([chips[bdf] for bdf in silent], flag)
         chips = _glx_chips(restored=True)
         silent = _silent_arcs(chips)
+    if not silent and _repair_iommu_types(chips):
+        chips = _glx_chips(restored=True)
+        silent = _silent_arcs(chips)
     faults = dict.fromkeys(silent, "has an ARC that does not answer")
     if len(chips) < GLX_CHIPS:
-        buses = [base + i for base in BH_UBB_BUS_IDS.values() for i in range(1, 9)]
-        for bdf in {f"0000:{bus:02x}:00.0" for bus in buses} - set(chips):
+        for bdf in {f"0000:{bus:02x}:00.0" for bus in GLX_BUSES} - set(chips):
             faults[bdf] = "did not come back"
     usual, odd = _odd_iommu_types()
     for bdf in odd:
