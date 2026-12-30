@@ -160,7 +160,9 @@ def test_lost_chip_is_named_and_the_others_can_be_used(galaxy, capsys):
     assert galaxy.run() == 1
     assert galaxy.sent(Flag.POST_RESET) == [ALL[:31]] * 2
     assert galaxy.writes == [RESCAN] * 2
-    assert f"chip {LAST} (tray 4) did not come back" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"Rescanning the PCIe bus for 1 chip(s): {LAST}\n" in out
+    assert f"chip {LAST} (tray 4) did not come back" in out
     assert galaxy.now < 25
 
 
@@ -208,12 +210,13 @@ def test_odd_iommu_type_is_changed_only_after_post_reset(galaxy):
     assert galaxy.tray_resets == 1 and len(galaxy.writes) == 3
 
 
-def test_pcie_link_that_stayed_down_is_reset(galaxy):
+def test_pcie_link_that_stayed_down_is_reset(galaxy, capsys):
     galaxy.on_tray_reset = lambda n: galaxy.config(LAST, b"\xff\xff", b"\xff\xff")
     galaxy.on_ioctl = lambda flag, ids: ids == [31] and galaxy.config(LAST, OK) and []
     assert galaxy.run() == 0
     assert galaxy.tray_resets == 1
     assert galaxy.sent(Flag.RESET_PCIE_LINK) == [ALL, [31]]
+    assert f"PCIe link of 1 chip(s): {LAST}\n" in capsys.readouterr().out
 
 
 def test_chip_that_was_down_before_is_not_link_reset_first(galaxy):
@@ -252,7 +255,9 @@ def test_silent_arc_is_set_up_again(galaxy, capsys, repaired):
         (Flag.POST_RESET, [31]),
     ]
     assert galaxy.tray_resets == (1 if repaired else 2)
-    assert ("ARC that does not answer" in capsys.readouterr().out) != repaired
+    out = capsys.readouterr().out
+    assert f"Resetting 1 chip(s) with a silent ARC: {LAST}\n" in out
+    assert ("ARC that does not answer" in out) != repaired
 
 
 def test_umd_is_asked_when_there_is_no_heartbeat_file(galaxy):
