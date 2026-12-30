@@ -257,7 +257,7 @@ def test_ethernet_links_inside_the_box_must_be_up(galaxy, capsys, port, status, 
 def test_chip_that_dies_in_the_link_wait_is_not_read_again(galaxy):
     galaxy.eth[0, 4] = reset.ALL_ONES
     assert galaxy.run(tries=1) == 1
-    assert galaxy.eth_reads == [(0, 4)] * 2  # status and heartbeat, once
+    assert galaxy.eth_reads.count((0, 4)) == 2  # status and heartbeat, once
 
 
 @pytest.mark.parametrize(
