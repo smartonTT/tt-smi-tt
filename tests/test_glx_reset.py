@@ -309,9 +309,8 @@ def test_only_a_vanished_chip_counts_as_a_failed_ioctl(monkeypatch):
     monkeypatch.setattr(reset, "reset_device_ioctl", ioctl)
     error = errno.ENOENT
     assert reset.parallel_reset_device_ioctl([0, 1, 2], Flag.POST_RESET) == [1]
-    error = (
-        errno.EBUSY
-    )  # a process shares the chip's memory: stop before the tray reset
+    # A process shares the chip's memory: stop before the tray reset
+    error = errno.EBUSY
     with pytest.raises(OSError):
         reset.parallel_reset_device_ioctl([0, 1, 2], Flag.RESET_PCIE_LINK)
 
