@@ -33,9 +33,8 @@ class Galaxy:
         self.on_tray_reset = self.on_write = self.on_ioctl = lambda *a: None
         self.silent = set()  # chips whose ARC stands still
         self.untrained = set()  # chips whose memory training failed; the ARC runs
-        self.eth = (
-            {}
-        )  # (index, port): its status; port "stuck": its firmware stands still
+        # (index, port): its status; "stuck": its firmware stands still
+        self.eth = {}
         self.eth_reads = []
         self.beats = itertools.count(1)
         (root / "devices").mkdir()
@@ -57,12 +56,6 @@ class Galaxy:
         (node / "tt_heartbeat").write_text("1")
         (self.root / f"{BDFS.index(bdf)}").mkdir(exist_ok=True)
         (self.root / f"{BDFS.index(bdf)}/pids").write_text("")
-        for name, value in (
-            ("current_link_speed", "32.0 GT/s PCIe"),
-            ("current_link_width", "8"),
-            ("max_link_width", "8"),
-        ):
-            (port / name).write_text(value)
         (port / "secondary_bus_number").write_text(f"{int(bdf[5:7], 16)}")
         for link, target in (
             (self.dev(bdf), chip),
@@ -250,35 +243,20 @@ def test_failed_post_reset_is_an_error(galaxy):
 
 
 @pytest.mark.parametrize("repaired", [True, False])
-def test_silent_arc_is_set_up_again(galaxy, capsys, repaired):
-    galaxy.silent = {31}
-
-    def on_ioctl(flag, ids):
-        if repaired and ids == [31] and flag == Flag.POST_RESET:
-            galaxy.silent = set()
-
-    galaxy.on_ioctl = on_ioctl
-    assert galaxy.run() == int(not repaired)
-    assert galaxy.ioctls[3:6] == [
-        (Flag.USER_RESET, [31]),
-        (Flag.RESET_PCIE_LINK, [31]),
-        (Flag.POST_RESET, [31]),
-    ]
-    assert galaxy.tray_resets == (1 if repaired else 3)
-    out = capsys.readouterr().out
-    assert f"Resetting 1 chip(s) with a silent ARC: {LAST}\n" in out
-    assert ("ARC that does not answer" in out) != repaired
-
-
-@pytest.mark.parametrize("repaired", [True, False])
-def test_failed_memory_training_is_reset_again(galaxy, capsys, repaired):
+@pytest.mark.parametrize(
+    "kind, fault",
+    [
+        ("silent", "has an ARC that does not answer"),
+        ("untrained", "cannot be used (GDDR training failure)"),
+    ],
+)
+def test_chip_that_did_not_start_is_reset_again(galaxy, capsys, kind, fault, repaired):
     galaxy.on_tray_reset = lambda n: setattr(
-        galaxy, "untrained", set() if repaired and n == 2 else {31}
+        galaxy, kind, set() if repaired and n == 2 else {31}
     )
     assert galaxy.run() == int(not repaired)
     assert galaxy.tray_resets == (2 if repaired else 3)
-    fault = f"chip {LAST} (tray 4) cannot be used (GDDR training failure) after"
-    assert fault in capsys.readouterr().out
+    assert f"chip {LAST} (tray 4) {fault} after" in capsys.readouterr().out
 
 
 def test_umd_is_asked_when_there_is_no_heartbeat_file(galaxy):
@@ -304,17 +282,6 @@ def test_chip_that_dies_in_the_link_wait_is_not_read_again(galaxy):
     galaxy.eth[0, 4] = reset.ALL_ONES
     assert galaxy.run(tries=1) == 1
     assert galaxy.eth_reads.count((0, 4)) == 2  # status and heartbeat, once
-
-
-@pytest.mark.parametrize(
-    "name, value",
-    [("current_link_speed", "2.5 GT/s PCIe"), ("current_link_width", "4")],
-)
-def test_slow_pcie_link_is_only_a_warning(galaxy, capsys, name, value):
-    (galaxy.root / f"port-{LAST}" / name).write_text(value)
-    assert galaxy.run() == 0
-    assert f"Warning: chip {LAST} has a slow PCIe link" in capsys.readouterr().out
-    assert galaxy.tray_resets == 1
 
 
 def test_wormhole_is_reset_as_before(galaxy, monkeypatch):

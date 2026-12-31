@@ -649,47 +649,10 @@ def _glx_link_faults(chips: dict) -> dict:
         time.sleep(0.2)
 
 
-def _warn_of_slow_pcie(chips: dict) -> None:
-    """A slow PCIe link is no failure: the chip works. Some Galaxies run at 16 GT/s on
-    purpose, none slower. The port above the chip knows how many lanes it should have.
-    """
-    for bdf in chips:
-        port = os.path.dirname(os.path.realpath(f"{SYSFS_PCI}/devices/{bdf}"))
-        try:
-            speed, width, lanes = (
-                float(open(f"{port}/{name}").read().split()[0])
-                for name in (
-                    "current_link_speed",
-                    "current_link_width",
-                    "max_link_width",
-                )
-            )
-        except (OSError, ValueError):  # no port above the chip, or "Unknown"
-            continue
-        if speed < 16 or width < lanes:
-            print(
-                CMD_LINE_COLOR.YELLOW,
-                f"Warning: chip {bdf} has a slow PCIe link ({speed} GT/s x{width:.0f}) after reset.",
-                CMD_LINE_COLOR.ENDC,
-            )
-
-
 def _glx_faults() -> dict:
     """{BDF: fault} of a Blackhole Galaxy's chips after POST_RESET."""
     chips = _glx_chips(restored=True)
     silent = _silent_arcs(chips)
-    if silent and should_use_secondary_bus_reset(True):
-        # POST_RESET can come before a chip's ARC runs, and tt-kmd then leaves the chip
-        # half set up
-        print(f"Resetting {len(silent)} chip(s) with a silent ARC: {', '.join(silent)}")
-        for flag in (
-            IoctlResetFlags.USER_RESET,
-            IoctlResetFlags.RESET_PCIE_LINK,
-            IoctlResetFlags.POST_RESET,
-        ):
-            parallel_reset_device_ioctl([chips[bdf] for bdf in silent], flag)
-        chips = _glx_chips(restored=True)
-        silent = _silent_arcs(chips)
     if not silent and _repair_iommu_types(chips):
         chips = _glx_chips(restored=True)
         silent = _silent_arcs(chips)
@@ -702,7 +665,6 @@ def _glx_faults() -> dict:
         faults.setdefault(bdf, f"has another IOMMU type than the others ({usual})")
     if not faults:
         faults = _glx_link_faults(chips)
-        _warn_of_slow_pcie(chips)
     return faults
 
 
