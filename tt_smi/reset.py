@@ -489,6 +489,8 @@ def _write_sysfs_pci(path: str, value: str) -> None:
         ["sudo", "-n", "tee", f"{SYSFS_PCI}/{path}"],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
+        # One left behind must not hold the stderr that our caller reads to its end
+        stderr=subprocess.DEVNULL,
         text=True,
     )
     try:
@@ -697,7 +699,7 @@ def _glx_faults() -> dict:
             faults[bdf] = "did not come back"
     usual, odd = _odd_iommu_types()
     for bdf in odd:
-        faults[bdf] = f"has another IOMMU type than the others ({usual})"
+        faults.setdefault(bdf, f"has another IOMMU type than the others ({usual})")
     if not faults:
         faults = _glx_link_faults(chips)
         _warn_of_slow_pcie(chips)

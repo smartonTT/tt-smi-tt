@@ -234,7 +234,7 @@ def main():
         sys.exit(0)
     # Handle ubb reset without backend
     if args.glx_reset:
-        # Galaxy reset; a Blackhole Galaxy with a fault is reset a second time
+        # Galaxy reset; a Blackhole Galaxy with a fault is reset up to three times
         try:
             # reinit has to be enabled to detect devices post reset
             glx_6u_trays_reset(reinit=not(args.no_reinit), print_status=is_tty, use_umd=not args.use_luwen)

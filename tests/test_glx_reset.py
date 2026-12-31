@@ -199,6 +199,13 @@ def test_rescanned_chip_gets_the_iommu_type_of_the_others(galaxy, capsys, held):
         ]
 
 
+def test_silent_arc_is_named_before_an_odd_iommu_type(galaxy, capsys):
+    galaxy.silent = {31}
+    (galaxy.dev(LAST) / "iommu_group/type").write_text("identity")
+    assert galaxy.run() == 1
+    assert f"chip {LAST} (tray 4) has an ARC that" in capsys.readouterr().out
+
+
 def test_odd_iommu_type_is_changed_only_after_post_reset(galaxy):
     """Before POST_RESET the chip has no BARs: a driver that binds then loses it."""
 
@@ -342,6 +349,11 @@ def test_sysfs_write_that_hangs_is_left_behind(monkeypatch, capsys):
         def communicate(self, value, timeout):
             raise subprocess.TimeoutExpired("tee", timeout)
 
-    monkeypatch.setattr(reset.subprocess, "Popen", lambda *a, **k: Tee())
+    def popen(*args, stdout, stderr, **kwargs):
+        # Else a caller that reads our output to the end hangs too
+        assert stdout == stderr == subprocess.DEVNULL
+        return Tee()
+
+    monkeypatch.setattr(reset.subprocess, "Popen", popen)
     reset._write_sysfs_pci("rescan", "1")
     assert "could not write /sys/bus/pci/rescan" in capsys.readouterr().out
