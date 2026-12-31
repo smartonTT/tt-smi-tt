@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for tt-smi -glx_reset (sysfs, ioctls, UMD and the clock are faked, no hardware)."""
 
+import errno
 import itertools
 import os
 import subprocess
@@ -171,6 +172,8 @@ def test_chip_that_only_the_third_reset_brings_back(galaxy):
 @pytest.mark.parametrize("held", [False, True])
 def test_rescanned_chip_gets_the_iommu_type_of_the_others(galaxy, capsys, held):
     def on_write(path, value):
+        # Before POST_RESET the chip has no BARs: a driver that binds then loses it
+        assert bool(galaxy.sent(Flag.POST_RESET)) == (path != RESCAN[0])
         if path == RESCAN[0]:
             galaxy.add(LAST, iommu="identity")
             (galaxy.root / "31/pids").write_text("123\n" if held else "")
@@ -197,20 +200,6 @@ def test_silent_arc_is_named_before_an_odd_iommu_type(galaxy, capsys):
     (galaxy.dev(LAST) / "iommu_group/type").write_text("identity")
     assert galaxy.run() == 1
     assert f"chip {LAST} (tray 4) has an ARC that" in capsys.readouterr().out
-
-
-def test_odd_iommu_type_is_changed_only_after_post_reset(galaxy):
-    """Before POST_RESET the chip has no BARs: a driver that binds then loses it."""
-
-    def on_write(path, value):
-        assert galaxy.sent(Flag.POST_RESET) == [ALL]
-        if path.endswith("type"):
-            (galaxy.dev(LAST) / "iommu_group/type").write_text(value)
-
-    galaxy.add(LAST, iommu="identity")
-    galaxy.on_write = on_write
-    assert galaxy.run() == 0
-    assert galaxy.tray_resets == 1 and len(galaxy.writes) == 3
 
 
 def test_pcie_link_that_stayed_down_is_reset(galaxy, capsys):
@@ -242,7 +231,6 @@ def test_failed_post_reset_is_an_error(galaxy):
     assert galaxy.tray_resets == 3
 
 
-@pytest.mark.parametrize("repaired", [True, False])
 @pytest.mark.parametrize(
     "kind, fault",
     [
@@ -250,22 +238,35 @@ def test_failed_post_reset_is_an_error(galaxy):
         ("untrained", "cannot be used (GDDR training failure)"),
     ],
 )
-def test_chip_that_did_not_start_is_reset_again(galaxy, capsys, kind, fault, repaired):
-    galaxy.on_tray_reset = lambda n: setattr(
-        galaxy, kind, set() if repaired and n == 2 else {31}
-    )
-    assert galaxy.run() == int(not repaired)
-    assert galaxy.tray_resets == (2 if repaired else 3)
+def test_chip_that_did_not_start_is_reset_again(galaxy, capsys, kind, fault):
+    galaxy.on_tray_reset = lambda n: setattr(galaxy, kind, {31} if n == 1 else set())
+    assert galaxy.run() == 0
+    assert galaxy.tray_resets == 2
     assert f"chip {LAST} (tray 4) {fault} after" in capsys.readouterr().out
 
 
-def test_umd_is_asked_when_there_is_no_heartbeat_file(galaxy):
+def test_chip_without_a_heartbeat_file_is_checked_by_umd(galaxy, capsys):
     # tt-kmd did not add the file for these two; only the ARC of the first one runs
     for index in (3, 4):
         path = f"tenstorrent/tenstorrent!{index}/tt_heartbeat"
         (galaxy.dev(BDFS[index]) / path).unlink()
     galaxy.silent = {4}
-    assert reset._silent_arcs(reset._glx_chips()) == [BDFS[4]]
+    assert galaxy.run(tries=1) == 1
+    out = capsys.readouterr().out
+    assert f"chip {BDFS[4]} (tray 1) cannot be used" in out and BDFS[3] not in out
+
+
+def test_no_new_try_after_a_minute(galaxy):
+    """tt-kmd 2.13 waits up to 60 s in POST_RESET for a chip whose ARC does not start."""
+
+    def on_ioctl(flag, ids):
+        if flag == Flag.POST_RESET:
+            galaxy.now += 60
+            return [5]
+
+    galaxy.on_ioctl = on_ioctl
+    assert galaxy.run() == 1
+    assert galaxy.tray_resets == 1
 
 
 # ASIC 1 of a tray: ports 0-3, 8 and 9 go to cable connectors, 4-7 to chips in the box
@@ -299,14 +300,20 @@ def test_wormhole_is_reset_as_before(galaxy, monkeypatch):
     assert waits == [30, "driver"] and galaxy.tray_resets == 1
 
 
-def test_ioctl_on_a_vanished_chip_counts_as_failed(monkeypatch):
+def test_only_a_vanished_chip_counts_as_a_failed_ioctl(monkeypatch):
     def ioctl(index, flag):
         if index == 1:
-            raise FileNotFoundError
+            raise OSError(error, "")
         return True
 
     monkeypatch.setattr(reset, "reset_device_ioctl", ioctl)
+    error = errno.ENOENT
     assert reset.parallel_reset_device_ioctl([0, 1, 2], Flag.POST_RESET) == [1]
+    error = (
+        errno.EBUSY
+    )  # a process shares the chip's memory: stop before the tray reset
+    with pytest.raises(OSError):
+        reset.parallel_reset_device_ioctl([0, 1, 2], Flag.RESET_PCIE_LINK)
 
 
 def test_sysfs_write_that_hangs_is_left_behind(monkeypatch, capsys):

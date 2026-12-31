@@ -8,6 +8,7 @@ Device-selection parsing for ``-r`` / ``--reset`` lives in
 :mod:`tt_smi.device_input`; this module focuses on the reset mechanism itself.
 """
 
+import errno
 import glob
 import os
 import subprocess
@@ -15,7 +16,8 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from typing import List
+from pathlib import Path
+from typing import List, Optional
 
 from tt_tools_common.ui_common.themes import CMD_LINE_COLOR
 from tt_tools_common.reset_common.wh_reset import WHChipReset
@@ -56,19 +58,10 @@ GLX_BDFS = [
 ]
 SYSFS_PCI = "/sys/bus/pci"
 PROC_TENSTORRENT = "/proc/driver/tenstorrent"
-# Ethernet ports of a Blackhole Galaxy that are wired to a chip in the same box, by ASIC
-# (last digit of the PCI bus). The others go to cable connectors, and one without a cable
-# never comes up. From UBB_BLACKHOLE in tt-metal's tools/scaleout/board/board.cpp.
-GLX_IN_BOX_PORTS = {
-    1: (4, 5, 6, 7),
-    2: (2, 3, 4, 5, 6, 7),
-    3: (2, 3, 4, 5, 6, 7),
-    4: (2, 3, 4, 5, 6, 7),
-    5: (0, 1, 4, 5, 6, 7),
-    6: (0, 1, 2, 3, 4, 5, 6, 7),
-    7: (0, 1, 2, 3, 4, 5, 6, 7),
-    8: (0, 1, 2, 3, 4, 5, 6, 7),
-}
+# Ethernet ports 0-7 of a Blackhole Galaxy that go to cable connectors, by ASIC (last digit
+# of the PCI bus). One without a cable never comes up; the others are wired to a chip in the
+# same box. From UBB_BLACKHOLE in tt-metal's tools/scaleout/board/board.cpp.
+GLX_CABLE_PORTS = {1: (0, 1, 2, 3), 2: (0, 1), 3: (0, 1), 4: (0, 1), 5: (2, 3)}
 # From tt-umd's blackhole_eth.hpp (eth_status_t): its Python API cannot read these two
 ETH_PORT_STATUS_ADDR = 0x7CC04  # 1 = up
 ETH_HEARTBEAT_ADDR = 0x7CC70
@@ -192,8 +185,10 @@ def parallel_reset_device_ioctl(device_ids: List[int], flag: int) -> List[int]:
     def ioctl_one(interface_id: int) -> tuple[int, bool]:
         try:
             return interface_id, reset_device_ioctl(interface_id, flag)
-        except OSError:  # the chip dropped off the bus
-            return interface_id, False
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ENXIO, errno.ENODEV):
+                raise  # such as EBUSY: a process shares the chip's memory
+            return interface_id, False  # the chip dropped off the bus
 
     failed: List[int] = []
     with ThreadPoolExecutor(max_workers=len(device_ids)) as pool:
@@ -464,11 +459,8 @@ def _glx_chips(restored: bool = False) -> dict:
 
 
 def _is_blackhole_galaxy() -> bool:
-    for path in glob.glob(f"{SYSFS_PCI}/drivers/tenstorrent/*/device"):
-        with open(path) as f:
-            if f.read().strip() == "0xb140":
-                return True
-    return False
+    paths = glob.glob(f"{SYSFS_PCI}/drivers/tenstorrent/*/device")
+    return any(Path(path).read_text().strip() == "0xb140" for path in paths)
 
 
 def _wait_for_glx_chips(timeout_s: int = 5) -> dict:
@@ -583,16 +575,14 @@ def _silent_arcs(chips: dict) -> List[str]:
         ) as f:
             return int(f.read())
 
-    first, dead = {}, []
+    first = {}
     for bdf in chips:
         try:
             first[bdf] = heartbeat(bdf)
         except FileNotFoundError:
-            # tt-kmd adds the file when it loads, if the ARC answers then: ask UMD instead
-            try:
-                TTDevice.create(chips[bdf]).init_tt_device(timedelta(seconds=3))
-            except Exception:
-                dead.append(bdf)
+            # tt-kmd adds the file when it loads, if the ARC answers then. UMD's start
+            # check in _glx_link_faults covers this chip.
+            continue
         except OSError:  # not running yet
             first[bdf] = None
 
@@ -612,7 +602,7 @@ def _silent_arcs(chips: dict) -> List[str]:
     while waiting and time.monotonic() < deadline:
         time.sleep(0.1)
         waiting = [bdf for bdf in waiting if silent(bdf)]
-    return dead + waiting
+    return waiting
 
 
 def _glx_link_faults(chips: dict) -> dict:
@@ -620,7 +610,10 @@ def _glx_link_faults(chips: dict) -> dict:
     a chip in this box that is not up after 15 s. The port's heartbeat must move too: its
     firmware can stand still while the status says up."""
     print("Waiting for the Ethernet links inside the box...")
-    waiting = {bdf: list(GLX_IN_BOX_PORTS.get(int(bdf[6], 16), ())) for bdf in chips}
+    waiting = {
+        bdf: [p for p in range(8) if p not in GLX_CABLE_PORTS.get(int(bdf[6], 16), ())]
+        for bdf in chips
+    }
     devices, beats = {}, {}
     deadline = time.monotonic() + 15
     while True:
@@ -677,6 +670,7 @@ def glx_6u_trays_reset(
     print_status: bool = True,
     use_umd: bool = False,
     tries: int = 3,
+    retry_until: Optional[float] = None,
 ):
     """
     Reset the ASICs on the galaxy systems with the following steps:
@@ -696,6 +690,8 @@ def glx_6u_trays_reset(
         print_status: Whether to print out animations while detecting chips.
         use_umd: Whether to enumerate/reinit with UMD or pyluwen.
         tries: How often to reset a Blackhole Galaxy at most.
+        retry_until: No new try after this time.monotonic(), by default 60 s from now:
+            tt-kmd 2.13 can wait that long in POST_RESET for a chip that does not start.
     """
     # First, check if we're trying to do anything other than a full reset
     if (
@@ -717,6 +713,7 @@ def glx_6u_trays_reset(
         CMD_LINE_COLOR.ENDC,
     )
 
+    retry_until = retry_until or time.monotonic() + 60
     blackhole = _is_blackhole_galaxy()
     if blackhole:
         device_ids = list(_glx_nodes().values())
@@ -794,10 +791,15 @@ def glx_6u_trays_reset(
             f"Error: chip {bdf} (tray {tray}) {fault} after reset.",
             CMD_LINE_COLOR.ENDC,
         )
-    if blackhole and (faults or post_reset_failed) and tries > 1:
+    retry = blackhole and tries > 1 and time.monotonic() < retry_until
+    if retry and (faults or post_reset_failed):
         print(CMD_LINE_COLOR.YELLOW, "Resetting again...", CMD_LINE_COLOR.ENDC)
         return glx_6u_trays_reset(
-            reinit, print_status=print_status, use_umd=use_umd, tries=tries - 1
+            reinit,
+            print_status=print_status,
+            use_umd=use_umd,
+            tries=tries - 1,
+            retry_until=retry_until,
         )
     if faults or post_reset_failed:
         sys.exit(1)
