@@ -8,14 +8,12 @@ Device-selection parsing for ``-r`` / ``--reset`` lives in
 :mod:`tt_smi.device_input`; this module focuses on the reset mechanism itself.
 """
 
-import errno
 import glob
 import os
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from typing import List, Optional
@@ -58,7 +56,6 @@ GLX_BDFS = [
     f"0000:{base + i:02x}:00.0" for base in BH_UBB_BUS_IDS.values() for i in range(1, 9)
 ]
 SYSFS_PCI = "/sys/bus/pci"
-PROC_TENSTORRENT = "/proc/driver/tenstorrent"
 # Ethernet ports 0-7 of a Blackhole Galaxy that go to cable connectors, by ASIC (last digit
 # of the PCI bus). One without a cable never comes up; the others are wired to a chip in the
 # same box. From UBB_BLACKHOLE in tt-metal's tools/scaleout/board/board.cpp.
@@ -184,12 +181,7 @@ def parallel_reset_device_ioctl(device_ids: List[int], flag: int) -> List[int]:
         return []
 
     def ioctl_one(interface_id: int) -> tuple[int, bool]:
-        try:
-            return interface_id, reset_device_ioctl(interface_id, flag)
-        except OSError as e:
-            if e.errno not in (errno.ENOENT, errno.ENXIO, errno.ENODEV):
-                raise  # such as EBUSY: a process shares the chip's memory
-            return interface_id, False  # the chip dropped off the bus
+        return interface_id, reset_device_ioctl(interface_id, flag)
 
     failed: List[int] = []
     with ThreadPoolExecutor(max_workers=len(device_ids)) as pool:
@@ -475,37 +467,9 @@ def _wait_for_glx_chips(timeout_s: int = 5) -> dict:
         time.sleep(0.5)
 
 
-def _write_sysfs_pci(path: str, value: str) -> None:
-    """Write a file under /sys/bus/pci as root. A failure only gets a warning: the
-    checks after POST_RESET name the chip that is still not right."""
-    # Not subprocess.run: it would wait for good for a write that hangs in the kernel.
-    # And one left behind must not hold the stderr that our caller reads to its end.
-    tee = subprocess.Popen(
-        ["sudo", "-n", "tee", f"{SYSFS_PCI}/{path}"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
-    with suppress(subprocess.TimeoutExpired):
-        tee.communicate(value, timeout=10)
-    if tee.returncode != 0:
-        print(f"Warning: could not write {SYSFS_PCI}/{path} (is sudo tee allowed?)")
-
-
-def _rescan_glx_chips(missing: List[str]) -> None:
-    """Rescan the PCIe port above each chip that is off the bus. Some hosts allow sudo
-    for these files only, not for /sys/bus/pci/rescan."""
-    for path in glob.glob(f"{SYSFS_PCI}/devices/*/secondary_bus_number"):
-        with open(path) as f:
-            bus = int(f.read())
-        if f"0000:{bus:02x}:00.0" in missing:
-            _write_sysfs_pci(f"devices/{path.split('/')[-2]}/rescan", "1")
-
-
 def _bring_glx_chips_back() -> dict:
-    """Wait for the chips after the tray reset and repair what the reset does not: a PCIe
-    link that stayed down, and a chip that is off the bus. Returns _glx_chips."""
+    """Wait for the chips after the tray reset, and reset the PCIe link of a chip whose
+    link stayed down. Returns _glx_chips."""
     chips = _wait_for_glx_chips()
     down = {bdf: i for bdf, i in _glx_nodes().items() if bdf not in chips}
     if down and should_use_secondary_bus_reset(True):
@@ -515,43 +479,7 @@ def _bring_glx_chips_back() -> dict:
         )
         # The driver has already waited 10 s for a link that failed
         chips = _wait_for_glx_chips(0 if failed else 5)
-    nodes = _glx_nodes()
-    if len(nodes) < GLX_CHIPS:
-        missing = [bdf for bdf in GLX_BDFS if bdf not in nodes]
-        print(
-            f"Rescanning the PCIe bus for {len(missing)} chip(s): {', '.join(missing)}"
-        )
-        _rescan_glx_chips(missing)
-        chips = _wait_for_glx_chips()
     return chips
-
-
-def _repair_iommu_types(chips: dict) -> dict:
-    """A chip that a rescan added has the kernel's default IOMMU type. If the host set
-    another one at boot, tt-metal cannot open them together. It can only change without a
-    driver, and not before POST_RESET: until then the chip has no BARs and a driver cannot
-    start on it. Returns {BDF: fault} of the chips that still differ."""
-
-    def iommu_type(bdf):
-        try:
-            return Path(f"{SYSFS_PCI}/devices/{bdf}/iommu_group/type").read_text()
-        except OSError:  # no IOMMU
-            return ""
-
-    types = [iommu_type(bdf) for bdf in chips]
-    usual = max(types, key=types.count, default="")
-    odd = [bdf for bdf, kind in zip(chips, types) if kind != usual]
-    for bdf in odd:
-        if Path(f"{PROC_TENSTORRENT}/{chips[bdf]}/pids").read_text().strip():
-            continue  # a process has the chip open
-        print(f"Changing the IOMMU type of chip {bdf} to {usual.strip()}...")
-        _write_sysfs_pci("drivers/tenstorrent/unbind", bdf)
-        _write_sysfs_pci(f"devices/{bdf}/iommu_group/type", usual)
-        _write_sysfs_pci("drivers/tenstorrent/bind", bdf)
-    if odd:
-        _wait_for_glx_chips()
-    fault = f"has another IOMMU type than the others ({usual.strip()})"
-    return {bdf: fault for bdf in odd if iommu_type(bdf) != usual}
 
 
 def _glx_link_faults(chips: dict) -> dict:
@@ -593,12 +521,9 @@ def _glx_link_faults(chips: dict) -> dict:
 
 def _glx_faults() -> dict:
     """{BDF: fault} of a Blackhole Galaxy's chips after POST_RESET."""
-    faults = _repair_iommu_types(_glx_chips(restored=True))
     chips = _glx_chips(restored=True)
-    if len(chips) < GLX_CHIPS:
-        for bdf in set(GLX_BDFS) - set(chips):
-            faults[bdf] = "did not come back"
-    return faults or _glx_link_faults(chips)
+    missing = set(GLX_BDFS) - set(chips)
+    return {bdf: "did not come back" for bdf in missing} or _glx_link_faults(chips)
 
 
 def glx_6u_trays_reset(
