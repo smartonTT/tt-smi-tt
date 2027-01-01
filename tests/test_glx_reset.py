@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for tt-smi -glx_reset (sysfs, ioctls, UMD and the clock are faked, no hardware)."""
 
+import errno
 import itertools
 import os
 import shutil
@@ -155,6 +156,28 @@ def test_chip_that_was_down_before_is_not_link_reset_first(galaxy):
     galaxy.on_tray_reset = lambda n: galaxy.config(LAST, OK)
     assert galaxy.run() == 0
     assert galaxy.sent(Flag.RESET_PCIE_LINK) == [ALL[:31]]
+
+
+def test_chip_that_the_tray_reset_missed_is_not_link_reset(galaxy):
+    """A link reset clears the marker too, so the chip would pass for a reset one."""
+    galaxy.on_tray_reset = lambda n: galaxy.config(LAST, MARKER)
+    assert galaxy.run() == 1
+    assert [31] not in galaxy.sent(Flag.RESET_PCIE_LINK)
+
+
+@pytest.mark.parametrize("code, raised", [(errno.ENODEV, False), (errno.EBUSY, True)])
+def test_ioctl_on_a_chip_that_dropped_off_the_bus(monkeypatch, code, raised):
+    def ioctl(index, flag):
+        if index == 1:
+            raise OSError(code, "")
+        return True
+
+    monkeypatch.setattr(reset, "reset_device_ioctl", ioctl)
+    if raised:
+        with pytest.raises(OSError):
+            reset.parallel_reset_device_ioctl([0, 1], Flag.POST_RESET)
+    else:
+        assert reset.parallel_reset_device_ioctl([0, 1], Flag.POST_RESET) == [1]
 
 
 def test_chip_that_post_reset_did_not_set_up_is_not_read(galaxy, capsys):

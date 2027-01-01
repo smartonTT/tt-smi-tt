@@ -8,6 +8,7 @@ Device-selection parsing for ``-r`` / ``--reset`` lives in
 :mod:`tt_smi.device_input`; this module focuses on the reset mechanism itself.
 """
 
+import errno
 import glob
 import os
 import subprocess
@@ -52,9 +53,11 @@ MINIMUM_BMC_VERSION_NO_RETIMER_RESET = "0.05.22"
 GLX_IPMI_OP_MODE_WITH_RETIMER = "0x0"
 GLX_IPMI_OP_MODE_NO_RETIMER = "0x3"
 GLX_CHIPS = 32
-GLX_BDFS = [
-    f"0000:{base + i:02x}:00.0" for base in BH_UBB_BUS_IDS.values() for i in range(1, 9)
-]
+GLX_TRAYS = {  # chip: tray, of a Blackhole Galaxy
+    f"0000:{bus + i:02x}:00.0": tray
+    for tray, bus in BH_UBB_BUS_IDS.items()
+    for i in range(1, 9)
+}
 SYSFS_PCI = "/sys/bus/pci"
 # Ethernet ports 0-7 of a Blackhole Galaxy that go to cable connectors, by ASIC (last digit
 # of the PCI bus). One without a cable never comes up; the others are wired to a chip in the
@@ -181,7 +184,12 @@ def parallel_reset_device_ioctl(device_ids: List[int], flag: int) -> List[int]:
         return []
 
     def ioctl_one(interface_id: int) -> tuple[int, bool]:
-        return interface_id, reset_device_ioctl(interface_id, flag)
+        try:
+            return interface_id, reset_device_ioctl(interface_id, flag)
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ENXIO, errno.ENODEV):
+                raise  # such as EBUSY: a process shares the chip's memory
+            return interface_id, False  # the chip dropped off the bus
 
     failed: List[int] = []
     with ThreadPoolExecutor(max_workers=len(device_ids)) as pool:
@@ -431,22 +439,28 @@ def _glx_nodes() -> dict:
     return {path.split("/")[-3]: int(path.rsplit("!", 1)[1]) for path in paths}
 
 
+def _glx_pci_command(bdf: str) -> Optional[int]:
+    """Low byte of the chip's PCI_COMMAND, None while its PCIe link is down."""
+    try:
+        with open(f"{SYSFS_PCI}/devices/{bdf}/config", "rb") as f:
+            config = f.read(6)
+    except OSError:  # it dropped off the bus
+        return None
+    return config[4] if config[:2] == b"\x52\x1e" else None
+
+
 def _glx_chips(restored: bool = False) -> dict:
     """The _glx_nodes whose PCIe link is up and whose reset marker (PCI_COMMAND bit 6, set
     by USER_RESET) is cleared. With restored, only those that POST_RESET set up again
     (memory space on, bit 1): the others must not be read."""
     chips = {}
     for bdf, index in _glx_nodes().items():
-        try:
-            with open(f"{SYSFS_PCI}/devices/{bdf}/config", "rb") as f:
-                config = f.read(6)
-        except OSError:  # it dropped off the bus
-            continue
-        if config[:2] != b"\x52\x1e" or config[4] & 0x40:
+        command = _glx_pci_command(bdf)
+        if command is None or command & 0x40:
             continue
         # udev creates the device file a moment after the sysfs entry
         if os.access(f"/dev/tenstorrent/{index}", os.R_OK | os.W_OK):
-            if config[4] & 2 or not restored:
+            if command & 2 or not restored:
                 chips[bdf] = index
     return chips
 
@@ -471,7 +485,8 @@ def _bring_glx_chips_back() -> dict:
     """Wait for the chips after the tray reset, and reset the PCIe link of a chip whose
     link stayed down. Returns _glx_chips."""
     chips = _wait_for_glx_chips()
-    down = {bdf: i for bdf, i in _glx_nodes().items() if bdf not in chips}
+    # Not a chip that the tray reset missed: a link reset would clear its marker too
+    down = {b: i for b, i in _glx_nodes().items() if _glx_pci_command(b) is None}
     if down and should_use_secondary_bus_reset(True):
         print(f"Resetting the PCIe link of {len(down)} chip(s): {', '.join(down)}")
         failed = parallel_reset_device_ioctl(
@@ -522,7 +537,7 @@ def _glx_link_faults(chips: dict) -> dict:
 def _glx_faults() -> dict:
     """{BDF: fault} of a Blackhole Galaxy's chips after POST_RESET."""
     chips = _glx_chips(restored=True)
-    missing = set(GLX_BDFS) - set(chips)
+    missing = set(GLX_TRAYS) - set(chips)
     return {bdf: "did not come back" for bdf in missing} or _glx_link_faults(chips)
 
 
@@ -649,11 +664,9 @@ def glx_6u_trays_reset(
         )
     faults = _glx_faults() if blackhole else {}
     for bdf, fault in sorted(faults.items()):
-        tray_bus = int(bdf.split(":")[1], 16) & 0xF0
-        tray = next((t for t, bus in BH_UBB_BUS_IDS.items() if bus == tray_bus), "?")
         print(
             CMD_LINE_COLOR.RED,
-            f"Error: chip {bdf} (tray {tray}) {fault} after reset.",
+            f"Error: chip {bdf} (tray {GLX_TRAYS.get(bdf, '?')}) {fault} after reset.",
             CMD_LINE_COLOR.ENDC,
         )
     retry = blackhole and tries > 1 and time.monotonic() < retry_until
