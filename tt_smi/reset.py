@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from typing import List, Optional
@@ -477,25 +478,19 @@ def _wait_for_glx_chips(timeout_s: int = 5) -> dict:
 def _write_sysfs_pci(path: str, value: str) -> None:
     """Write a file under /sys/bus/pci as root. A failure only gets a warning: the
     checks after POST_RESET name the chip that is still not right."""
+    # Not subprocess.run: it would wait for good for a write that hangs in the kernel.
+    # And one left behind must not hold the stderr that our caller reads to its end.
     tee = subprocess.Popen(
         ["sudo", "-n", "tee", f"{SYSFS_PCI}/{path}"],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        # One left behind must not hold the stderr that our caller reads to its end
         stderr=subprocess.DEVNULL,
         text=True,
     )
-    try:
-        # Not subprocess.run: it would wait for good for a write that hangs in the kernel
+    with suppress(subprocess.TimeoutExpired):
         tee.communicate(value, timeout=10)
-    except subprocess.TimeoutExpired:
-        pass
     if tee.returncode != 0:
-        print(
-            CMD_LINE_COLOR.YELLOW,
-            f"Warning: could not write {SYSFS_PCI}/{path} (is sudo tee allowed?)",
-            CMD_LINE_COLOR.ENDC,
-        )
+        print(f"Warning: could not write {SYSFS_PCI}/{path} (is sudo tee allowed?)")
 
 
 def _rescan_glx_chips(missing: List[str]) -> None:
@@ -506,19 +501,6 @@ def _rescan_glx_chips(missing: List[str]) -> None:
             bus = int(f.read())
         if f"0000:{bus:02x}:00.0" in missing:
             _write_sysfs_pci(f"devices/{path.split('/')[-2]}/rescan", "1")
-
-
-def _odd_iommu_types() -> tuple:
-    """(IOMMU type of most chips, the chips that have another one)"""
-    types = {}
-    for bdf in _glx_chips():
-        try:
-            with open(f"{SYSFS_PCI}/devices/{bdf}/iommu_group/type") as f:
-                types[bdf] = f.read().strip()
-        except OSError:  # no IOMMU
-            types[bdf] = ""
-    usual = max(types.values(), key=list(types.values()).count, default="")
-    return usual, [bdf for bdf in types if types[bdf] != usual]
 
 
 def _bring_glx_chips_back() -> dict:
@@ -544,65 +526,32 @@ def _bring_glx_chips_back() -> dict:
     return chips
 
 
-def _repair_iommu_types(chips: dict) -> bool:
+def _repair_iommu_types(chips: dict) -> dict:
     """A chip that a rescan added has the kernel's default IOMMU type. If the host set
-    another one at boot, UMD refuses the mix. It can only change without a driver, and not
-    before POST_RESET: until then the chip has no BARs and a driver cannot start on it.
-    Returns whether there was such a chip."""
-    usual, odd = _odd_iommu_types()
-    for bdf in odd:
+    another one at boot, tt-metal cannot open them together. It can only change without a
+    driver, and not before POST_RESET: until then the chip has no BARs and a driver cannot
+    start on it. Returns {BDF: fault} of the chips that still differ."""
+
+    def iommu_type(bdf):
         try:
-            with open(f"{PROC_TENSTORRENT}/{chips[bdf]}/pids") as f:
-                if f.read().strip():  # a process has the chip open
-                    continue
-        except (KeyError, OSError):
-            continue
-        print(f"Changing the IOMMU type of chip {bdf} to {usual}...")
+            return Path(f"{SYSFS_PCI}/devices/{bdf}/iommu_group/type").read_text()
+        except OSError:  # no IOMMU
+            return ""
+
+    types = [iommu_type(bdf) for bdf in chips]
+    usual = max(types, key=types.count, default="")
+    odd = [bdf for bdf, kind in zip(chips, types) if kind != usual]
+    for bdf in odd:
+        if Path(f"{PROC_TENSTORRENT}/{chips[bdf]}/pids").read_text().strip():
+            continue  # a process has the chip open
+        print(f"Changing the IOMMU type of chip {bdf} to {usual.strip()}...")
         _write_sysfs_pci("drivers/tenstorrent/unbind", bdf)
         _write_sysfs_pci(f"devices/{bdf}/iommu_group/type", usual)
         _write_sysfs_pci("drivers/tenstorrent/bind", bdf)
     if odd:
         _wait_for_glx_chips()
-    return bool(odd)
-
-
-def _silent_arcs(chips: dict) -> List[str]:
-    """The chips whose ARC heartbeat, about 10 a second, does not move within 3 s."""
-
-    def heartbeat(bdf):
-        with open(
-            f"{SYSFS_PCI}/devices/{bdf}/tenstorrent/tenstorrent!{chips[bdf]}/tt_heartbeat"
-        ) as f:
-            return int(f.read())
-
-    first = {}
-    for bdf in chips:
-        try:
-            first[bdf] = heartbeat(bdf)
-        except FileNotFoundError:
-            # tt-kmd adds the file when it loads, if the ARC answers then. UMD's start
-            # check in _glx_link_faults covers this chip.
-            continue
-        except OSError:  # not running yet
-            first[bdf] = None
-
-    def silent(bdf):
-        if first[bdf] == ALL_ONES:  # dead: another read can crash the host
-            return True
-        try:
-            now = heartbeat(bdf)
-        except OSError:
-            return True
-        if now == ALL_ONES:
-            first[bdf] = now
-        return now == first[bdf]
-
-    waiting = list(first)
-    deadline = time.monotonic() + 3
-    while waiting and time.monotonic() < deadline:
-        time.sleep(0.1)
-        waiting = [bdf for bdf in waiting if silent(bdf)]
-    return waiting
+    fault = f"has another IOMMU type than the others ({usual.strip()})"
+    return {bdf: fault for bdf in odd if iommu_type(bdf) != usual}
 
 
 def _glx_link_faults(chips: dict) -> dict:
@@ -644,21 +593,12 @@ def _glx_link_faults(chips: dict) -> dict:
 
 def _glx_faults() -> dict:
     """{BDF: fault} of a Blackhole Galaxy's chips after POST_RESET."""
+    faults = _repair_iommu_types(_glx_chips(restored=True))
     chips = _glx_chips(restored=True)
-    silent = _silent_arcs(chips)
-    if not silent and _repair_iommu_types(chips):
-        chips = _glx_chips(restored=True)
-        silent = _silent_arcs(chips)
-    faults = dict.fromkeys(silent, "has an ARC that does not answer")
     if len(chips) < GLX_CHIPS:
         for bdf in set(GLX_BDFS) - set(chips):
             faults[bdf] = "did not come back"
-    usual, odd = _odd_iommu_types()
-    for bdf in odd:
-        faults.setdefault(bdf, f"has another IOMMU type than the others ({usual})")
-    if not faults:
-        faults = _glx_link_faults(chips)
-    return faults
+    return faults or _glx_link_faults(chips)
 
 
 def glx_6u_trays_reset(

@@ -32,8 +32,7 @@ class Galaxy:
         self.tray_resets = 0
         self.writes = []  # sysfs writes
         self.on_tray_reset = self.on_write = self.on_ioctl = lambda *a: None
-        self.silent = set()  # chips whose ARC stands still
-        self.untrained = set()  # chips whose memory training failed; the ARC runs
+        self.untrained = set()  # chips whose memory training failed
         # (index, port): its status; "stuck": its firmware stands still
         self.eth = {}
         self.eth_reads = []
@@ -54,7 +53,6 @@ class Galaxy:
         (chip / "iommu_group").mkdir(exist_ok=True)
         (chip / "iommu_group/type").write_text(iommu)
         (chip / "device").write_text(device_id)
-        (node / "tt_heartbeat").write_text("1")
         (self.root / f"{BDFS.index(bdf)}").mkdir(exist_ok=True)
         (self.root / f"{BDFS.index(bdf)}/pids").write_text("")
         (port / "secondary_bus_number").write_text(f"{int(bdf[5:7], 16)}")
@@ -76,10 +74,6 @@ class Galaxy:
 
     def sleep(self, seconds):
         self.now += seconds
-        for index, bdf in enumerate(BDFS):
-            if index not in self.silent and self.dev(bdf).exists():
-                path = self.dev(bdf) / f"tenstorrent/tenstorrent!{index}/tt_heartbeat"
-                path.write_text(str(next(self.beats)))
 
     def ioctl(self, ids, flag):
         self.ioctls.append((flag, sorted(ids)))
@@ -109,8 +103,6 @@ class Galaxy:
             return 1 if status == "stuck" else status
 
         def init_tt_device(timeout):
-            if index in self.silent:
-                raise RuntimeError("ARC not started")
             if index in self.untrained:
                 raise RuntimeError("GDDR training failure\nLocation: x.cpp")
 
@@ -195,13 +187,6 @@ def test_rescanned_chip_gets_the_iommu_type_of_the_others(galaxy, capsys, held):
         ]
 
 
-def test_silent_arc_is_named_before_an_odd_iommu_type(galaxy, capsys):
-    galaxy.silent = {31}
-    (galaxy.dev(LAST) / "iommu_group/type").write_text("identity")
-    assert galaxy.run() == 1
-    assert f"chip {LAST} (tray 4) has an ARC that" in capsys.readouterr().out
-
-
 def test_pcie_link_that_stayed_down_is_reset(galaxy, capsys):
     galaxy.on_tray_reset = lambda n: galaxy.config(LAST, b"\xff\xff", b"\xff\xff")
     galaxy.on_ioctl = lambda flag, ids: ids == [31] and galaxy.config(LAST, OK) and []
@@ -231,29 +216,12 @@ def test_failed_post_reset_is_an_error(galaxy):
     assert galaxy.tray_resets == 3
 
 
-@pytest.mark.parametrize(
-    "kind, fault",
-    [
-        ("silent", "has an ARC that does not answer"),
-        ("untrained", "cannot be used (GDDR training failure)"),
-    ],
-)
-def test_chip_that_did_not_start_is_reset_again(galaxy, capsys, kind, fault):
-    galaxy.on_tray_reset = lambda n: setattr(galaxy, kind, {31} if n == 1 else set())
+def test_chip_that_did_not_start_is_reset_again(galaxy, capsys):
+    galaxy.on_tray_reset = lambda n: setattr(galaxy, "untrained", {31} if n == 1 else ())
     assert galaxy.run() == 0
     assert galaxy.tray_resets == 2
-    assert f"chip {LAST} (tray 4) {fault} after" in capsys.readouterr().out
-
-
-def test_chip_without_a_heartbeat_file_is_checked_by_umd(galaxy, capsys):
-    # tt-kmd did not add the file for these two; only the ARC of the first one runs
-    for index in (3, 4):
-        path = f"tenstorrent/tenstorrent!{index}/tt_heartbeat"
-        (galaxy.dev(BDFS[index]) / path).unlink()
-    galaxy.silent = {4}
-    assert galaxy.run(tries=1) == 1
-    out = capsys.readouterr().out
-    assert f"chip {BDFS[4]} (tray 1) cannot be used" in out and BDFS[3] not in out
+    fault = f"chip {LAST} (tray 4) cannot be used (GDDR training failure) after"
+    assert fault in capsys.readouterr().out
 
 
 def test_no_new_try_after_a_minute(galaxy):
