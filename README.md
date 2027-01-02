@@ -364,7 +364,7 @@ By default, the reset command will re-initialize the boards after reset. Use the
 There are several options available for resetting Galaxy 6U trays.
   - Use the `-r/--reset` argument and treat it like any other pcie card. Warning - Needs CPLD FW v1.16 or higher. 
   - glx_reset: resets the galaxy without resetting PCIe retimers when BMC v0.05.22+ is present; falls back to the legacy retimer reset on older BMCs
-  - glx_reset_auto: same as -glx_reset, but resets up to 3 times if an Ethernet failure has been detected
+  - glx_reset_auto: same as -glx_reset, but resets up to 3 times if an Ethernet failure has been detected (on a Blackhole Galaxy: same as -glx_reset)
 
 ### Full galaxy reset
 ```

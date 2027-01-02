@@ -557,7 +557,7 @@ def glx_6u_trays_reset(
     2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
     3. Wait until all chips are back (Wormhole: wait for 30s first)
     4. Perform POST_RESET ioctl on all chips
-    5. Blackhole: check the chips, and start again once if the reset broke one
+    5. Blackhole: check the chips, and start again once if one that was up is now bad
     6. Reinit all chips
 
     Args:
@@ -568,7 +568,7 @@ def glx_6u_trays_reset(
         reset_time: The reset time to use. resolution 10ms (ex. 0xF => 15 => 150ms)
         print_status: Whether to print out animations while detecting chips.
         use_umd: Whether to enumerate/reinit with UMD or pyluwen.
-        retry: Whether to reset a Blackhole Galaxy again if the reset broke a chip.
+        retry: Whether to reset a Blackhole Galaxy again if a chip that was up is now bad.
     """
     # First, check if we're trying to do anything other than a full reset
     if (
@@ -670,12 +670,11 @@ def glx_6u_trays_reset(
         )
     # Not for a chip that was down before: another reset does not bring it back, but can
     # break a good one. Nor after 60 s, which tt-kmd 2.13 can wait for a chip to start.
-    if blackhole and retry and time.monotonic() - start < 60:
-        if post_reset_failed or up.keys() & faults:
-            print(CMD_LINE_COLOR.YELLOW, "Resetting again...", CMD_LINE_COLOR.ENDC)
-            return glx_6u_trays_reset(
-                reinit, print_status=print_status, use_umd=use_umd, retry=False
-            )
+    if blackhole and retry and up.keys() & faults and time.monotonic() - start < 60:
+        print(CMD_LINE_COLOR.YELLOW, "Resetting again...", CMD_LINE_COLOR.ENDC)
+        return glx_6u_trays_reset(
+            reinit, print_status=print_status, use_umd=use_umd, retry=False
+        )
     if faults or post_reset_failed:
         sys.exit(1)
 

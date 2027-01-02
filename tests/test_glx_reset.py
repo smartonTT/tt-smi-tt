@@ -190,7 +190,6 @@ def test_chip_that_post_reset_did_not_set_up_is_not_read(galaxy, capsys):
 def test_failed_post_reset_is_an_error(galaxy):
     galaxy.on_ioctl = lambda flag, ids: [5] if flag == Flag.POST_RESET else []
     assert galaxy.run() == 1
-    assert galaxy.tray_resets == 2
 
 
 def test_chip_that_did_not_start_is_reset_again(galaxy, capsys):
@@ -210,6 +209,7 @@ def test_no_new_try_after_a_minute(galaxy):
             return [5]
 
     galaxy.on_ioctl = on_ioctl
+    galaxy.untrained = {5}
     assert galaxy.run() == 1
     assert galaxy.tray_resets == 1
 
