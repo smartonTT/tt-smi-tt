@@ -364,7 +364,7 @@ By default, the reset command will re-initialize the boards after reset. Use the
 There are several options available for resetting Galaxy 6U trays.
   - Use the `-r/--reset` argument and treat it like any other pcie card. Warning - Needs CPLD FW v1.16 or higher. 
   - glx_reset: resets the galaxy without resetting PCIe retimers when BMC v0.05.22+ is present; falls back to the legacy retimer reset on older BMCs
-  - glx_reset_auto: same as -glx_reset, but resets up to 3 times if an Ethernet failure has been detected (on a Blackhole Galaxy, -glx_reset does this too)
+  - glx_reset_auto: same as -glx_reset, but resets up to 3 times if an Ethernet failure has been detected
 
 ### Full galaxy reset
 ```
@@ -379,7 +379,7 @@ Waiting for the Ethernet links inside the box...
 ```
 This prefers `ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF` (no PCIe retimer reset). If that command fails — including older BMCs that reject it with `rsp=0xc9` (Parameter out of range) — tt-smi prints an error and falls back to the legacy `0x0` retimer reset so the trays still reset. BMC firmware v0.05.22 or later is required for the no-retimer path.
 
-On a Blackhole Galaxy (output above) the command takes about 7 s. It exits 0 only when all 32 chips have started and every Ethernet link inside the box is up; otherwise it resets up to twice more, then names the chip and exits 1. Cable (QSFP) ports are not checked. With a dead chip it can take 1.5 minutes: do not kill it, because the chips cannot be used before it is done.
+On a Blackhole Galaxy (output above) the command takes about 7 s. It exits 0 only when all 32 chips have started and every Ethernet link inside the box is up; otherwise it names the chip and exits 1. If that chip was up before the reset, it first resets once more. Cable (QSFP) ports are not checked. With a fault it can take 1.5 minutes: do not kill it, because the chips cannot be used before it is done.
 
 To identify the correct tray number for resetting specific devices, users can run `tt-smi -glx_list_tray_to_device / --galaxy_6u_list_tray_to_device`. This command displays a mapping table that shows the relationship between tray numbers, tray bus IDs, and the corresponding PCI device IDs, making it easier to target the appropriate devices for reset operations. Note that this command should not be run in a virtual machine (VM) environment as it requires direct hardware access to the Galaxy system.
 

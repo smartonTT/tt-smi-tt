@@ -130,16 +130,16 @@ def test_lost_chip_is_named_and_the_others_can_be_used(galaxy, capsys):
     """Issue #302."""
     galaxy.remove(LAST)
     assert galaxy.run() == 1
-    assert galaxy.sent(Flag.POST_RESET) == [ALL[:31]] * 3
+    assert galaxy.sent(Flag.POST_RESET) == [ALL[:31]]  # down before: no new try
     out = capsys.readouterr().out
     assert f"chip {LAST} (tray 4) did not come back" in out
-    assert galaxy.now < 40
+    assert galaxy.now < 20
 
 
-def test_chip_that_only_the_third_reset_brings_back(galaxy):
-    galaxy.on_tray_reset = lambda n: galaxy.config(LAST, OK if n == 3 else MARKER)
+def test_chip_that_only_the_second_reset_brings_back(galaxy):
+    galaxy.on_tray_reset = lambda n: galaxy.config(LAST, OK if n == 2 else MARKER)
     assert galaxy.run() == 0
-    assert galaxy.sent(Flag.POST_RESET) == [ALL[:31], ALL[:31], ALL]
+    assert galaxy.sent(Flag.POST_RESET) == [ALL[:31], ALL]
 
 
 def test_pcie_link_that_stayed_down_is_reset(galaxy, capsys):
@@ -190,7 +190,7 @@ def test_chip_that_post_reset_did_not_set_up_is_not_read(galaxy, capsys):
 def test_failed_post_reset_is_an_error(galaxy):
     galaxy.on_ioctl = lambda flag, ids: [5] if flag == Flag.POST_RESET else []
     assert galaxy.run() == 1
-    assert galaxy.tray_resets == 3
+    assert galaxy.tray_resets == 2
 
 
 def test_chip_that_did_not_start_is_reset_again(galaxy, capsys):
@@ -221,12 +221,12 @@ def test_ethernet_links_inside_the_box_must_be_up(galaxy, capsys, port, status, 
     assert galaxy.run() == code
     fault = f"chip {BDFS[0]} (tray 1) has Ethernet port(s) [{port}] down"
     assert (fault in capsys.readouterr().out) == bool(code)
-    assert galaxy.tray_resets == (3 if code else 1)
+    assert galaxy.tray_resets == (2 if code else 1)
 
 
 def test_chip_that_dies_in_the_link_wait_is_not_read_again(galaxy):
     galaxy.eth[0, 4] = reset.ALL_ONES
-    assert galaxy.run(tries=1) == 1
+    assert galaxy.run(retry=False) == 1
     assert galaxy.eth_reads.count((0, 4)) == 2  # status and heartbeat, once
 
 

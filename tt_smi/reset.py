@@ -549,8 +549,7 @@ def glx_6u_trays_reset(
     reset_time: str = "0xF",
     print_status: bool = True,
     use_umd: bool = False,
-    tries: int = 3,
-    retry_until: Optional[float] = None,
+    retry: bool = True,
 ):
     """
     Reset the ASICs on the galaxy systems with the following steps:
@@ -558,7 +557,7 @@ def glx_6u_trays_reset(
     2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
     3. Wait until all chips are back (Wormhole: wait for 30s first)
     4. Perform POST_RESET ioctl on all chips
-    5. Blackhole: check the chips, and start again if one has a fault
+    5. Blackhole: check the chips, and start again once if the reset broke one
     6. Reinit all chips
 
     Args:
@@ -569,9 +568,7 @@ def glx_6u_trays_reset(
         reset_time: The reset time to use. resolution 10ms (ex. 0xF => 15 => 150ms)
         print_status: Whether to print out animations while detecting chips.
         use_umd: Whether to enumerate/reinit with UMD or pyluwen.
-        tries: How often to reset a Blackhole Galaxy at most.
-        retry_until: No new try after this time.monotonic(), by default 60 s from now:
-            tt-kmd 2.13 can wait that long in POST_RESET for a chip that does not start.
+        retry: Whether to reset a Blackhole Galaxy again if the reset broke a chip.
     """
     # First, check if we're trying to do anything other than a full reset
     if (
@@ -593,10 +590,12 @@ def glx_6u_trays_reset(
         CMD_LINE_COLOR.ENDC,
     )
 
-    retry_until = retry_until or time.monotonic() + 60
+    start = time.monotonic()
     blackhole = _is_blackhole_galaxy()
     if blackhole:
-        device_ids = list(_glx_nodes().values())
+        nodes = _glx_nodes()
+        up = {b: i for b, i in nodes.items() if _glx_pci_command(b) is not None}
+        device_ids = list(nodes.values())
     elif use_umd:
         device_ids = list(PCIDevice.enumerate_devices())
     else:
@@ -610,7 +609,7 @@ def glx_6u_trays_reset(
         )
         # Not for a chip that is down already: the driver would wait 10 s for its link
         for interface_id in parallel_reset_device_ioctl(
-            list(_glx_chips().values()) if blackhole else device_ids,
+            list(up.values()) if blackhole else device_ids,
             IoctlResetFlags.RESET_PCIE_LINK,
         ):
             print(
@@ -669,16 +668,14 @@ def glx_6u_trays_reset(
             f"Error: chip {bdf} (tray {GLX_TRAYS.get(bdf, '?')}) {fault} after reset.",
             CMD_LINE_COLOR.ENDC,
         )
-    retry = blackhole and tries > 1 and time.monotonic() < retry_until
-    if retry and (faults or post_reset_failed):
-        print(CMD_LINE_COLOR.YELLOW, "Resetting again...", CMD_LINE_COLOR.ENDC)
-        return glx_6u_trays_reset(
-            reinit,
-            print_status=print_status,
-            use_umd=use_umd,
-            tries=tries - 1,
-            retry_until=retry_until,
-        )
+    # Not for a chip that was down before: another reset does not bring it back, but can
+    # break a good one. Nor after 60 s, which tt-kmd 2.13 can wait for a chip to start.
+    if blackhole and retry and time.monotonic() - start < 60:
+        if post_reset_failed or up.keys() & faults:
+            print(CMD_LINE_COLOR.YELLOW, "Resetting again...", CMD_LINE_COLOR.ENDC)
+            return glx_6u_trays_reset(
+                reinit, print_status=print_status, use_umd=use_umd, retry=False
+            )
     if faults or post_reset_failed:
         sys.exit(1)
 
